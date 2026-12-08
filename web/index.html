@@ -41,7 +41,14 @@
     </section>
 
     <section class="card coverage-card" aria-labelledby="coverage-title">
-      <h2 id="coverage-title">Couverture de la veille <span class="muted" id="coverage-window"></span></h2>
+      <div class="map-head coverage-head">
+        <h2 id="coverage-title">Couverture de la veille <span class="muted" id="coverage-window"></span></h2>
+        <div class="seg" id="coverage-period" role="group" aria-label="Période de couverture" hidden>
+          <button type="button" value="1" aria-controls="coverage" aria-pressed="false">Jour</button>
+          <button type="button" value="7" aria-controls="coverage" aria-pressed="false">Semaine</button>
+          <button type="button" value="30" aria-controls="coverage" aria-pressed="true">Mois</button>
+        </div>
+      </div>
       <div id="coverage" aria-live="polite"><p class="muted">Chargement de la couverture…</p></div>
     </section>
 

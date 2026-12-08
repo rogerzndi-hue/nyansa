@@ -382,7 +382,7 @@ def make_handler(
 
         def do_GET(self) -> None:  # noqa: N802
             url = urlparse(self.path)
-            path, query = url.path, parse_qs(url.query)
+            path, query = url.path, parse_qs(url.query, keep_blank_values=url.path == "/api/coverage")
             if not self._local_host():
                 return self._json({"detail": "HÃ´te refusÃ©"}, 403)
             if path.startswith("/api/deliverables"):
@@ -461,7 +461,12 @@ def make_handler(
             if path == "/alerts/rules":
                 return self._json(alerts.describe_rules())
             if path == "/coverage":
-                return self._cached_json("coverage", lambda: services.coverage_report(store))
+                try:
+                    window_days = services.coverage_period_days(query.get("days", ["30"])[-1])
+                except ValueError as exc:
+                    return self._json({"detail": str(exc)}, 422)
+                return self._cached_json(f"coverage:{window_days}",
+                                         lambda: services.coverage_report(store, window_days=window_days))
             return self._json({"detail": "Introuvable"}, 404)
 
         def _static(self, path: str) -> None:

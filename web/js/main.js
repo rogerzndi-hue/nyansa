@@ -11,10 +11,16 @@ const EV_PAGE = 40;
 const EVENT_LIMIT = 500;
 const ALERT_LIMIT = 100;
 const ALERTS_SHOWN = 30;
+const COVERAGE_MONTH_DAYS = 30;
+const COVERAGE_LABELS = { 1: "24 dernières heures", 7: "7 derniers jours", 30: "30 derniers jours" };
 const state = { alerts: [], alertsExternal: false, alertsStale: false, showAcked: false, showAllAlerts: false, risk: [], events: [], meta: null, region: "", country: "", domain: "", channel: "", evLimit: EV_PAGE, sig: "", selected: null, byIso: {}, mode: "sat", map: null, borders: undefined, tileNote: null, eventsPending: false, eventsError: false };
 let eventRequest = 0;
 let alertRevision = 0;
+let coverageDays = COVERAGE_MONTH_DAYS;
 let coverageSignature = "";
+let coverageDetailsOpen = false;
+let comparisonCoverageSignature = "";
+const coverageRequests = new Map();
 let countryCoverage;
 let comparisonState;
 let sourceRefresh;
@@ -253,29 +259,86 @@ function renderKpis() {
   );
 }
 
+function initCoveragePeriod() {
+  if (state.meta.demo) return;
+  const group = $("coverage-period");
+  group.hidden = false;
+  $("coverage-window").textContent = `· ${COVERAGE_LABELS[coverageDays]}`;
+  group.addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    const days = Number(button.value);
+    if (days === coverageDays && coverageSignature) return;
+    if (days !== coverageDays) {
+      coverageDays = days;
+      $("coverage-window").textContent = `· ${COVERAGE_LABELS[days]}`;
+      for (const choice of group.querySelectorAll("button")) {
+        choice.setAttribute("aria-pressed", String(choice === button));
+      }
+    }
+    setCoverageMessage("Chargement de la couverture…");
+    renderCoverage();
+  });
+}
+
+function setCoverageMessage(message) {
+  const target = $("coverage");
+  coverageDetailsOpen = target.querySelector("details")?.open ?? coverageDetailsOpen;
+  target.replaceChildren(h("p", { class: "muted" }, message));
+  coverageSignature = "";
+}
+
+function requestCoverage(days) {
+  if (coverageRequests.has(days)) return coverageRequests.get(days);
+  const request = api.coverage(days).then((data) => {
+    if (!data.country_media || data.window_days !== days) throw new Error("Couverture détaillée indisponible");
+    if (days === COVERAGE_MONTH_DAYS) {
+      const signature = JSON.stringify(data.country_media);
+      if (signature !== comparisonCoverageSignature) {
+        comparisonCoverageSignature = signature;
+        countryCoverage = data;
+        renderComparison();
+      }
+    }
+    return data;
+  }).catch((error) => {
+    if (days === COVERAGE_MONTH_DAYS && countryCoverage === undefined) {
+      countryCoverage = null;
+      renderComparison();
+    }
+    throw error;
+  }).finally(() => coverageRequests.delete(days));
+  coverageRequests.set(days, request);
+  return request;
+}
+
+function refreshCoverage() {
+  const result = renderCoverage();
+  if (state.meta.demo || coverageDays === COVERAGE_MONTH_DAYS) return result;
+  return Promise.allSettled([result, requestCoverage(COVERAGE_MONTH_DAYS)]);
+}
+
 async function renderCoverage() {
   const target = $("coverage");
   if (state.meta.demo) {
-    target.replaceChildren(h("p", { class: "muted" }, "La couverture réelle s’affiche lorsque la collecte est active."));
+    setCoverageMessage("La couverture réelle s’affiche lorsque la collecte est active.");
     return;
   }
+  const days = coverageDays;
   try {
-    const data = await api.coverage();
+    const data = await requestCoverage(days);
+    if (days !== coverageDays) return;
     const byCountry = data.country_media;
-    if (!byCountry) throw new Error("Couverture détaillée indisponible");
-    const signature = JSON.stringify([byCountry, data.last_collected_at]);
+    const signature = JSON.stringify([days, byCountry, data.last_collected_at]);
     if (signature === coverageSignature) return;
     coverageSignature = signature;
-    countryCoverage = data;
-    renderComparison();
     const observedFor = ({ iso3 }) => byCountry[iso3]?.publishers_observed ?? 0;
     const countries = [...state.risk].sort((a, b) => observedFor(a) - observedFor(b)
       || a.country_name.localeCompare(b.country_name, "fr"));
     const observed = countries.filter(({ iso3 }) => byCountry[iso3]?.publishers_observed > 0).length;
     const multiple = countries.filter(({ iso3 }) => byCountry[iso3]?.publishers_observed > 1).length;
     const targeted = countries.filter(({ iso3 }) => byCountry[iso3]?.feeds_configured > 0).length;
-    $("coverage-window").textContent = `· ${data.window_days} derniers jours`;
-    const open = target.querySelector("details")?.open ?? false;
+    coverageDetailsOpen = target.querySelector("details")?.open ?? coverageDetailsOpen;
     const header = ["Pays", "Flux ciblés configurés", "Flux avec articles datés conservés", "Éditeurs observés dans ce pays"];
     const rows = countries.map(({ iso3, country_name }) => h("tr", {},
       h("th", { scope: "row" }, country_name),
@@ -287,16 +350,12 @@ async function renderCoverage() {
         ` · ${multiple} avec au moins deux éditeurs observés · ${targeted} ciblés par un flux configuré`),
       h("p", { class: "muted small" }, "Le pays ciblé par un flux peut différer du pays où se déroule l’événement. Deux éditeurs observés peuvent avoir traité des événements différents."),
       ...(data.last_collected_at ? [h("p", { class: "muted small" }, `Derniers articles en base collectés le ${fmtDateTime(data.last_collected_at)}.`)] : []),
-      h("details", { open }, h("summary", {}, "Voir la couverture des pays"),
+      h("details", { open: coverageDetailsOpen }, h("summary", {}, "Voir la couverture des pays"),
         h("div", { class: "table-wrap coverage-countries" },
           h("table", {}, h("thead", {}, h("tr", {}, header.map((label) => h("th", { scope: "col" }, label)))),
             h("tbody", {}, rows)))));
   } catch {
-    if (!coverageSignature) {
-      target.textContent = "Couverture momentanément indisponible.";
-      countryCoverage = null;
-      renderComparison();
-    }
+    if (days === coverageDays && !coverageSignature) setCoverageMessage("Couverture momentanément indisponible pour cette période.");
   }
 }
 
@@ -530,7 +589,7 @@ async function refreshDashboard() {
 }
 
 function refreshAll() {
-  return Promise.allSettled([refreshDashboard(), refreshEvents(), renderCoverage(), renderSources()]);
+  return Promise.allSettled([refreshDashboard(), refreshEvents(), refreshCoverage(), renderSources()]);
 }
 
 function setMode(mode) { state.mode = mode; renderMap(); }
@@ -570,7 +629,7 @@ async function main() {
     banner.textContent = meta.mode === "live"
       ? "Veille sur sources réelles"
       : "Données fictives de démonstration";
-    renderFilters(); applyUrlState(); renderLegend();
+    renderFilters(); applyUrlState(); renderLegend(); initCoveragePeriod();
     $("events").addEventListener("click", (e) => { // délégation : un seul écouteur ; les liens gardent leur comportement
       const row = e.target.closest("tr[data-country]");
       if (row && !e.target.closest("a, details")) select(row.dataset.country, { focus: true });
@@ -583,7 +642,7 @@ async function main() {
     render();
     loadBordersProgressive((b) => { state.borders = b; state.map?.setBorders(b); updateNote(); }) // 110 m puis 50 m
       .then((level) => { if (!level) { state.borders = null; updateNote(); } });
-    await Promise.allSettled([refreshEvents(), renderCoverage(), renderSources()]);
+    await Promise.allSettled([refreshEvents(), refreshCoverage(), renderSources()]);
     state.sig = JSON.stringify([risk, al, state.alertsStale]);
     $("al-all").addEventListener("change", (e) => { state.showAcked = e.target.checked; renderAlerts(); });
     $("al-scope-toggle").addEventListener("click", () => { state.showAllAlerts = !state.showAllAlerts; renderAlerts(); });

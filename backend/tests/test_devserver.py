@@ -41,6 +41,15 @@ class DevServerTest(unittest.TestCase):
         self.assertEqual(self.get("/api/events?country=XXX")[0], 404)
         self.assertEqual(self.get("/api/events?domain=nope")[0], 422)
 
+    def test_coverage_cache_keeps_periods_separate(self):
+        for query, days in (("", 30), ("?days=1", 1), ("?days=7", 7), ("?days=30", 30), ("?days=1", 1)):
+            with self.subTest(query=query):
+                status, body, _ = self.get("/api/coverage" + query)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["window_days"], days)
+        self.assertEqual(self.get("/api/coverage?days=2")[0], 422)
+        self.assertEqual(self.get("/api/coverage?days=")[0], 422)
+
     def test_static_and_traversal(self):
         self.assertEqual(self.get("/")[0], 200)
         self.assertEqual(self.get("/..%2f..%2fREADME.md")[0], 404)

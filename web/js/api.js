@@ -23,7 +23,7 @@ export const api = {
   alertRules: () => getJson("api/alerts/rules"),
   ackAlert: (id) => request("POST", `api/alerts/${seg(id)}/ack`, {}),
   unrouted: () => getJson("api/unrouted"),
-  coverage: () => getJson("api/coverage"),
+  coverage: (days = 30) => getJson(`api/coverage?days=${seg(days)}`),
   // réseaux sociaux
   social: (params = {}) => getJson("api/social?" + new URLSearchParams(Object.entries(params).filter(([, v]) => v))),
   addWatch: (body) => request("POST", "api/social/watches", body),

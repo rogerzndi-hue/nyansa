@@ -27,6 +27,10 @@ select { background: var(--panel2); color: var(--text); border: 1px solid var(--
 .al-head-actions .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #al-scope { margin: 0 0 8px; }
 #events-title { scroll-margin-top: 16px; }
+.coverage-head h2 { margin: 0; }
+#coverage-period button { min-height: 44px; }
+#coverage-period button:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+#coverage-period button[aria-pressed="true"]:focus-visible { outline-color: var(--bg); }
 #coverage .coverage-countries { max-height: 22rem; overflow: auto; margin-top: 8px; }
 #coverage summary { cursor: pointer; }
 #f-country { max-width: min(235px, 65vw); }

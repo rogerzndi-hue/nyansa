@@ -151,6 +151,13 @@ def risk_to_dict(r: CountryRisk, store: StoreProtocol | None = None) -> dict:
     return d
 
 
+def coverage_period_days(value: str = "30") -> int:
+    """Périodes sélectionnables sur le tableau de bord."""
+    if value not in ("1", "7", "30"):
+        raise ValueError("Période de couverture attendue en jours (1, 7 ou 30).")
+    return int(value)
+
+
 def coverage_report(store: StoreProtocol, as_of: datetime | None = None, window_days: int = 30) -> dict:
     """Indicateurs de biais de couverture : langues, routage, pays sans données ou à source unique."""
     as_of = as_of or datetime.now(timezone.utc)

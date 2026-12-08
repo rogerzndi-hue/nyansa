@@ -631,8 +631,12 @@ def create_app(store: StoreProtocol | None = None) -> FastAPI:
             raise HTTPException(status_code=exc.status, detail=str(exc))
 
     @app.get("/api/coverage")
-    def api_coverage(request: Request, role: str = reader):
-        return services.coverage_report(request.app.state.store)
+    def api_coverage(request: Request, days: str = "30", role: str = reader) -> dict:
+        try:
+            window_days = services.coverage_period_days(days)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return services.coverage_report(request.app.state.store, window_days=window_days)
 
     # ------------------------------------------------------------------
     # Livrables : catalogue, rapports, versions, contrôles et exports

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import unittest
+from datetime import datetime, timedelta, timezone
 
 HAS_FASTAPI = importlib.util.find_spec("fastapi") is not None and importlib.util.find_spec("httpx2") is not None
 
@@ -86,6 +87,38 @@ class ApiTest(unittest.TestCase):
     def test_countries_filter_by_region(self):
         rows = self.client.get("/countries", params={"region": "NORTH"}, headers=self.analyst).json()
         self.assertEqual({r["iso3"] for r in rows}, {"MAR", "DZA", "TUN", "LBY", "EGY", "MRT", "ESH"})
+
+    def test_coverage_period_counts_only_articles_inside_the_window(self):
+        from nyansa.models import RawDocument, Source
+        from nyansa.pipeline import process_document
+
+        store = self.client.app.state.store
+        now = datetime.now(timezone.utc)
+        for source_id, age in (("a", 0), ("b", 3), ("c", 12)):
+            published = now - timedelta(days=age, hours=2)
+            url = f"https://{source_id}.example.test"
+            store.add_source(Source(source_id, source_id, "rss", "B", url=url,
+                                    country_iso3="MLI", publisher_id=source_id))
+            process_document(store, RawDocument(
+                source_id=source_id, title="Attaque armée à Bamako au Mali", text="",
+                fetched_at=published + timedelta(minutes=5), published_at=published, url=f"{url}/article",
+            ))
+
+        for days, expected in ((1, 1), (7, 2), (30, 3)):
+            with self.subTest(days=days):
+                response = self.client.get("/api/coverage", params={"days": days}, headers=self.analyst)
+                self.assertEqual(response.status_code, 200)
+                coverage = response.json()
+                self.assertEqual((coverage["window_days"], coverage["documents"]), (days, expected))
+                self.assertEqual(coverage["country_media"]["MLI"], {
+                    "publishers_observed": expected, "feeds_configured": 3, "feeds_with_articles": expected,
+                })
+
+        self.assertEqual(self.client.get("/api/coverage", headers=self.analyst).json()["window_days"], 30)
+        self.assertEqual(self.client.get("/coverage?window_days=10", headers=self.analyst).json()["window_days"], 10)
+        for invalid in ("", "2", "31", "semaine"):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.client.get("/api/coverage", params={"days": invalid}, headers=self.analyst).status_code, 422)
 
 
 if __name__ == "__main__":
