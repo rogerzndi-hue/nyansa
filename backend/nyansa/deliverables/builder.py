@@ -17,10 +17,10 @@ from datetime import datetime, timedelta, timezone
 
 from ..countries import COUNTRIES_BY_ISO
 from ..models import Event
-from ..services import coverage_report, risk_map
+from ..services import coverage_report, event_sources, linked_media_publisher_count, risk_map, safe_url
 from ..store_protocol import StoreProtocol
 from ..taxonomy import DOMAIN_LABELS_FR, LEVEL_LABELS_FR, REGION_LABELS_FR, Domain, Region
-from .catalog import CLASSIFICATIONS, DETAIL_LEVELS, LABELS, LANGUAGES, SECTIONS, TEMPLATES
+from .catalog import CLASSIFICATIONS, DECISION_FIELDS, DETAIL_LEVELS, LABELS, LANGUAGES, SECTIONS, TEMPLATES
 
 DOMAIN_LABELS_EN = {
     "GEO": "Geopolitics and diplomacy", "ECO": "Economy and finance", "SEC": "Security", "SOC": "Social movements",
@@ -125,7 +125,7 @@ class _Sources:
             doc = self.store.get_document(ref.document_id)
             if doc is None:
                 continue
-            url = doc.url if doc.url and doc.url.startswith(("http://", "https://")) else None
+            url = safe_url(doc.url)
             if doc.id not in self._by_doc and url in self._by_url:
                 self._by_doc[doc.id] = self._by_url[url]
             if doc.id not in self._by_doc:
@@ -133,8 +133,8 @@ class _Sources:
                 self.items.append({
                     "n": len(self.items) + 1, "document_id": doc.id, "source_id": ref.source_id,
                     "source_name": source.name if source else ref.source_id,
-                    "channel": source.channel if source else "media", "reliability": ref.reliability,
-                    "title": doc.title[:300], "url": doc.url if doc.url and doc.url.startswith(("http://", "https://")) else None,
+                    "channel": "social" if ref.social else source.channel if source else "unknown",
+                    "reliability": ref.reliability, "title": doc.title[:300], "url": url,
                     "published_at": doc.published_at.isoformat() if doc.published_at else None,
                     "collected_at": doc.fetched_at.isoformat(),
                 })
@@ -162,7 +162,7 @@ def casualty_figures(titles: list[str]) -> list[int]:
 
 
 def event_status(event: Event, store: StoreProtocol) -> str:
-    """Confirmé = au moins deux sources médias distinctes ; les réseaux sociaux ne corroborent pas."""
+    """Statut historique utilisé par les règles d'alertes non vérifiées."""
     media = set()
     for ref in event.refs:
         source = store.get_source(ref.source_id)
@@ -173,6 +173,18 @@ def event_status(event: Event, store: StoreProtocol) -> str:
     return "confirmed" if len(media) >= 2 else "single_source"
 
 
+def _report_event_status(event: Event, store: StoreProtocol) -> str:
+    sources = event_sources(event, store)
+    publisher_count = linked_media_publisher_count(sources)
+    if publisher_count >= 2:
+        return "media_crosscheck"
+    if publisher_count == 1:
+        return "one_media_publisher"
+    if sources and all(ref.social or source["channel"] == "social" for ref, source in zip(event.refs, sources)):
+        return "unconfirmed_social"
+    return "insufficient_evidence"
+
+
 def _bid() -> str:
     return uuid.uuid4().hex[:10]
 
@@ -181,7 +193,8 @@ def _block(kind: str, text: str, refs: list[int] | None = None, **extra: object)
     return {"id": _bid(), "kind": kind, "text": text, "refs": refs or [], "auto": True, **extra}
 
 
-def build_report(store: StoreProtocol, params: BuildParams, now: datetime | None = None, demo: bool = False) -> dict:
+def build_report(store: StoreProtocol, params: BuildParams, now: datetime | None = None, demo: bool = False,
+                 *, include_decision: bool = True) -> dict:
     now = now or datetime.now(timezone.utc)
     template, lang = TEMPLATES[params.template_id], params.language
     L = LABELS[lang]
@@ -204,15 +217,15 @@ def build_report(store: StoreProtocol, params: BuildParams, now: datetime | None
             continue
         events.append(e)
     by_crit = sorted(events, key=lambda e: (e.criticality, e.occurred_at), reverse=True)
-    status = {e.id: event_status(e, store) for e in events}
+    status = {e.id: _report_event_status(e, store) for e in events}
 
-    def fact(e: Event) -> dict:
+    def event_block(e: Event, kind: str = "fact") -> dict:
         text = f"{e.occurred_at:%Y-%m-%d} — {cname(e.country_iso3)}. {e.title.strip()} [{dom_label(e.domain.value)} · Admiralty {e.admiralty} · {lvl_label[e.level]}]"
         docs = [store.get_document(r.document_id) for r in e.refs]
         figures = casualty_figures([d.title for d in docs if d is not None])
         if len(figures) > 1:  # sources en désaccord : on ne choisit pas, on le dit
             text += " Bilans divergents selon les sources : " + " ; ".join(f"{n:,}".replace(",", " ") for n in figures) + "."
-        return _block("fact", text[:MAX_TEXT], sources.refs(e), status=status[e.id], event_id=e.id)
+        return _block(kind, text[:MAX_TEXT], sources.refs(e), status=status[e.id], event_id=e.id)
 
     def heading(text: str) -> dict:
         return _block("heading", text)
@@ -263,8 +276,18 @@ def build_report(store: StoreProtocol, params: BuildParams, now: datetime | None
         ranked = sorted(groups.items(), key=lambda kv: max(e.criticality for e in kv[1]), reverse=True)[:max_groups]
         for k, evs in ranked:
             out.append(heading(label(k)))
-            out.extend(fact(e) for e in evs[:per_group])
+            out.extend(event_block(e) for e in evs[:per_group])
         return out
+
+    def priority_events() -> list[dict]:
+        selected = [e for e in by_crit if e.level in ("high", "critical")][:cap]
+        if not selected:
+            message = ("Les données collectées pour ce périmètre et cette période ne contiennent aucun événement de criticité estimée élevée ou critique."
+                       if lang == "fr" else "The data collected for this scope and period contain no events with an estimated severity of high or critical.")
+            return [_block("computed", message)]
+        message = ("La sélection retient les événements de criticité estimée élevée ou critique. Consultez le statut et les liens des sources pour examiner chaque événement."
+                   if lang == "fr" else "This list includes events with an estimated severity of high or critical. Check the evidence status and source links when reviewing each event.")
+        return [_block("computed", message), *(event_block(e, "computed") for e in selected)]
 
     def trends() -> list[dict]:
         if not events:
@@ -334,11 +357,11 @@ def build_report(store: StoreProtocol, params: BuildParams, now: datetime | None
 
     builders = {
         "summary": summary,
-        "key_facts": lambda: [fact(e) for e in by_crit[:cap]] or empty(),
+        "key_facts": lambda: [event_block(e) for e in by_crit[:cap]] or empty(),
         "facts_region": lambda: grouped(lambda e: COUNTRIES_BY_ISO[e.country_iso3].region.value, reg_label, max(2, cap // 2), 5),
         "facts_country": lambda: grouped(lambda e: e.country_iso3, cname, max(2, cap // 3), 15),
-        "priority_alerts": lambda: [fact(e) for e in by_crit if e.level in ("high", "critical")][:cap] or empty(),
-        "chronology": lambda: [fact(e) for e in sorted(events, key=lambda e: e.occurred_at)[: int(cap * 2.5)]] or empty(),
+        "priority_alerts": priority_events,
+        "chronology": lambda: [event_block(e) for e in sorted(events, key=lambda e: e.occurred_at)[: int(cap * 2.5)]] or empty(),
         "risk_table": risk_rows,
         "country_scores": scores,
         "trends": trends,
@@ -383,15 +406,18 @@ def build_report(store: StoreProtocol, params: BuildParams, now: datetime | None
 
     scope_label = (", ".join(cname(c) for c in params.countries) if params.countries
                    else reg_label(params.region) if params.region else ("Afrique" if lang == "fr" else "Africa"))
+    meta = {"recipient": params.recipient, "analyst": params.analyst, "organization": params.organization,
+            "classification": params.classification, "instructions": params.instructions,
+            "built_at": now.isoformat(), "drafter": "template", "demo": demo}
+    if include_decision and template.id == "executive_brief":
+        meta["decision"] = dict.fromkeys(DECISION_FIELDS, "")
     return {
         "template_id": template.id,
         "title": f"{getattr(template, lang)} — {scope_label} — {start:%Y-%m-%d} – {end:%Y-%m-%d}",
         "language": lang,
         "params": {"countries": list(params.countries), "region": params.region, "domains": list(params.domains), "detail": params.detail,
                    "start": start.isoformat(), "end": end.isoformat()},
-        "meta": {"recipient": params.recipient, "analyst": params.analyst, "organization": params.organization,
-                 "classification": params.classification, "instructions": params.instructions,
-                 "built_at": now.isoformat(), "drafter": "template", "demo": demo},
+        "meta": meta,
         "sections": sections,
         "sources": sources.items,
         "warnings": warnings,

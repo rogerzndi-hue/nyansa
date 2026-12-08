@@ -84,6 +84,14 @@ def _report_error(exc) -> JSONResponse:
         },
     )
 
+def _auth_mode() -> str:
+    return os.getenv("NYANSA_AUTH_MODE", "oidc").strip().lower()
+
+
+def _decision_access() -> bool:
+    return _auth_mode() != "public"
+
+
 def create_app(store: StoreProtocol | None = None) -> FastAPI:
     # Magasin de secours : les tests sans lifespan peuvent utiliser l'API.
     data = store or InMemoryStore()
@@ -92,7 +100,7 @@ def create_app(store: StoreProtocol | None = None) -> FastAPI:
     from .alerts import AlertCenter
     from .deliverables.report import ReportStore
 
-    fallback_reports = ReportStore()
+    fallback_reports = ReportStore(decision_access=_decision_access)
     fallback_alerts = AlertCenter(external=False)
     fallback_watches = WatchBook()
     fallback_lock = threading.RLock()
@@ -134,6 +142,7 @@ def create_app(store: StoreProtocol | None = None) -> FastAPI:
                     "config/watches.json",
                 ),
                 demo_store_factory=_demo_store,
+                decision_access=_decision_access,
             )
 
             data = runtime.store
@@ -202,7 +211,7 @@ def create_app(store: StoreProtocol | None = None) -> FastAPI:
     def current_role(
         x_dev_role: Annotated[str | None, Header()] = None,
     ) -> str:
-        auth_mode = os.getenv("NYANSA_AUTH_MODE", "oidc").strip().lower()
+        auth_mode = _auth_mode()
 
         # En public, aucun header client ne peut élever les permissions.
         if auth_mode == "public":
@@ -228,7 +237,7 @@ def create_app(store: StoreProtocol | None = None) -> FastAPI:
     ) -> str:
         # En mode public, ne pas faire passer un header libre pour une
         # identité vérifiée dans les journaux.
-        if os.getenv("NYANSA_AUTH_MODE", "oidc").strip().lower() == "public":
+        if _auth_mode() == "public":
             return "public"
 
         actor = unquote(x_dev_user or "").strip()
@@ -323,10 +332,16 @@ def create_app(store: StoreProtocol | None = None) -> FastAPI:
     ) -> dict:
         active_store = request.app.state.store
 
-        if active_store.get_source(body.source_id) is None:
+        source = active_store.get_source(body.source_id)
+        if source is None:
             raise HTTPException(
                 status_code=422,
                 detail=f"Source inconnue : {body.source_id}",
+            )
+        if not request.app.state.demo and source.kind != "manual":
+            raise HTTPException(
+                status_code=422,
+                detail="La saisie manuelle doit utiliser une source de type manuel.",
             )
 
         outcome = services.ingest_manual(
@@ -353,7 +368,7 @@ def create_app(store: StoreProtocol | None = None) -> FastAPI:
         role: str = reader,
     ) -> list[dict]:
         return [
-            services.risk_to_dict(r)
+            services.risk_to_dict(r, request.app.state.store)
             for r in services.risk_map(request.app.state.store)
         ]
 
@@ -370,7 +385,8 @@ def create_app(store: StoreProtocol | None = None) -> FastAPI:
                 detail=f"{code} n'est pas évalué (statut non réglé)",
             )
         return services.risk_to_dict(
-            services.risk_for_country(request.app.state.store, code)
+            services.risk_for_country(request.app.state.store, code),
+            request.app.state.store,
         )
 
     @app.get("/coverage")
@@ -423,7 +439,7 @@ def create_app(store: StoreProtocol | None = None) -> FastAPI:
         role: str = reader,
     ) -> list[dict]:
         return [
-            services.risk_to_dict(r)
+            services.risk_to_dict(r, request.app.state.store)
             for r in services.risk_map(request.app.state.store)
         ]
 
@@ -687,6 +703,7 @@ def create_app(store: StoreProtocol | None = None) -> FastAPI:
                 request.app.state.store,
                 params,
                 demo=request.app.state.demo,
+                include_decision=request.app.state.reports.decision_enabled,
             )
 
         from .deliverables.report import ReportError

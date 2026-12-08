@@ -8,7 +8,50 @@ import { clear, h } from "./dom.js";
 const $ = (id) => document.getElementById(id);
 const STATUS = { draft: "Brouillon", in_review: "En validation", validated: "Validé", archived: "Archivé" };
 const KIND = { fact: "Fait", computed: "Calcul", estimate: "Estimation", hypothesis: "Hypothèse" };
-const EVIDENCE = { confirmed: "Confirmé (2 sources ou plus)", single_source: "Source unique", unconfirmed_social: "Réseaux sociaux seuls : non confirmé" };
+const EVIDENCE = {
+  fr: {
+    confirmed: "Confirmé (2 sources ou plus)",
+    single_source: "Source unique",
+    unconfirmed_social: "Non confirmé (réseaux sociaux seuls)",
+    media_crosscheck: "Plusieurs éditeurs médias liés",
+    one_media_publisher: "Un seul éditeur média lié",
+    insufficient_evidence: "Aucun éditeur média comptabilisé",
+  },
+  en: {
+    confirmed: "Confirmed (2 or more sources)",
+    single_source: "Single source",
+    unconfirmed_social: "Unconfirmed (social media only)",
+    media_crosscheck: "Multiple linked media publishers",
+    one_media_publisher: "One linked media publisher",
+    insufficient_evidence: "No media publishers counted",
+  },
+};
+const DECISION_LABELS = {
+  fr: {
+    heading: "Décision proposée",
+    proposal: "Décision attendue",
+    owner: "Responsable",
+    due_date: "Échéance",
+    impact_if_deferred: "Conséquences d’un report",
+    draftHelp: "Les quatre champs sont requis pour soumettre le document à validation.",
+    empty: "À renseigner",
+  },
+  en: {
+    heading: "Proposed decision",
+    proposal: "Decision requested",
+    owner: "Owner",
+    due_date: "Due date",
+    impact_if_deferred: "Consequences of delay",
+    draftHelp: "Complete all four fields before submitting the document for review.",
+    empty: "To be completed",
+  },
+};
+const DECISION_FIELDS = [
+  { key: "proposal", multiline: true, maxLength: 500 },
+  { key: "owner", type: "text", maxLength: 120 },
+  { key: "due_date", type: "date" },
+  { key: "impact_if_deferred", multiline: true, maxLength: 500 },
+];
 const ROLES = { analyst: "Analyste", validator: "Validateur", manager: "Responsable de veille", executive: "Décideur (lecture)", admin: "Administrateur" };
 const EDIT = new Set(["analyst", "admin"]);
 const VALIDATE = new Set(["validator", "manager", "admin"]);
@@ -188,7 +231,7 @@ function setReportLocation(id) {
 function showReport(rec) {
   requests.report++;
   state.rec = rec;
-  state.work = rec && { title: rec.title, meta: { ...rec.meta }, sections: clone(rec.sections) };
+  state.work = rec && { title: rec.title, meta: clone(rec.meta), sections: clone(rec.sections) };
   state.dirty = false;
   state.issues = [];
   setReportLocation(rec?.id);
@@ -215,19 +258,31 @@ async function openReport(id) {
 }
 
 // --- éditeur --------------------------------------------------------------------------------------------
+function referenceLink(number) {
+  return h("a", {
+    href: `#src-${number}`,
+    class: "ref",
+    onclick: (event) => {
+      event.preventDefault();
+      $(`src-${number}`)?.scrollIntoView({ block: "center" });
+    },
+  }, `[${number}]`);
+}
+
 function withRefs(text) {
   return String(text).split(/(\[\d{1,4}\])/).map((part) => {
     const m = /^\[(\d{1,4})\]$/.exec(part);
-    return m ? h("a", { href: `#src-${m[1]}`, class: "ref", onclick: (e) => { e.preventDefault(); $(`src-${m[1]}`)?.scrollIntoView({ block: "center" }); } }, part) : part;
+    return m ? referenceLink(m[1]) : part;
   });
 }
 
 const touch = () => { editRevision++; state.dirty = true; const b = $("save-btn"); if (b) b.disabled = false; const d = $("dirty"); if (d) d.hidden = false; };
 function rerender() { const y = window.scrollY; renderEditor(); window.scrollTo(0, y); }
 
-function autoBlock(sec, b, editable) {
+function autoBlock(sec, b, editable, language) {
   const tag = h("span", { class: `tag t-${b.kind}` }, KIND[b.kind] ?? b.kind);
-  const evid = b.status ? h("span", { class: `tag e-${b.status}` }, EVIDENCE[b.status] ?? b.status) : null;
+  const evidenceLabels = EVIDENCE[language] ?? EVIDENCE.fr;
+  const evid = b.status ? h("span", { class: `tag e-${b.status}` }, evidenceLabels[b.status] ?? b.status) : null;
   const remove = editable ? h("button", { type: "button", class: "btn small-btn", title: "Les blocs calculés ne se modifient pas ; ils se retirent",
     onclick: () => { sec.blocks = sec.blocks.filter((x) => x.id !== b.id); touch(); rerender(); } }, "Retirer") : null;
   if (b.kind === "heading") return h("h4", {}, b.text, remove);
@@ -235,7 +290,8 @@ function autoBlock(sec, b, editable) {
     return h("div", { class: "blk" }, h("div", { class: "table-wrap" }, h("table", {}, h("thead", {}, h("tr", {}, (b.head ?? []).map((x) => h("th", {}, x)))),
       h("tbody", {}, (b.rows ?? []).map((r) => h("tr", {}, r.map((c) => h("td", {}, c)))))), remove));
   }
-  return h("div", { class: "blk" }, tag, evid, h("p", { class: "pre" }, withRefs(b.text)), remove);
+  const citations = (b.refs ?? []).map(referenceLink);
+  return h("div", { class: "blk" }, tag, evid, h("p", { class: "pre" }, b.text, citations.length ? " " : null, citations), remove);
 }
 
 function analystBlock(sec, b, editable) {
@@ -263,7 +319,7 @@ function sectionView(sec, idx, rec, editable) {
   const na = sec.mode === "analyst" && editable
     ? h("label", { class: "small muted" }, h("input", { type: "checkbox", checked: sec.na, onchange: (e) => { sec.na = e.target.checked; touch(); } }), " Sans objet")
     : sec.na ? h("span", { class: "tag" }, "Sans objet") : null;
-  const body = locked ? sourcesView(rec) : sec.blocks.map((b) => (b.auto ? autoBlock(sec, b, editable) : analystBlock(sec, b, editable)));
+  const body = locked ? sourcesView(rec) : sec.blocks.map((b) => (b.auto ? autoBlock(sec, b, editable, rec.language) : analystBlock(sec, b, editable)));
   const issues = state.issues.filter((i) => i.section === sec.key);
   return h("section", { class: "dl-sec", id: `sec-${sec.key}` },
     h("h3", {}, sec.title, h("span", { class: `tag ${sec.mode === "analyst" ? "t-todo" : ""}` }, sec.mode === "analyst" ? "à rédiger" : "calculé"), h("span", { class: "dl-tools" }, moves)),
@@ -372,6 +428,37 @@ async function loadVersions(box, rec) {
   } }, "Comparer")), out);
 }
 
+function decisionView(decision, language, editable) {
+  const labels = DECISION_LABELS[language] ?? DECISION_LABELS.fr;
+  const issues = state.issues.filter((issue) => issue.section === "decision");
+  const fields = DECISION_FIELDS.map(({ key, type, multiline, maxLength }) => {
+    const value = decision[key] ?? "";
+    const className = multiline ? "dl-decision-wide" : undefined;
+    if (!editable) {
+      const display = key === "due_date" && value
+        ? new Date(`${value}T00:00:00Z`).toLocaleDateString(language === "en" ? "en-GB" : "fr-FR", {
+          dateStyle: "long", timeZone: "UTC",
+        })
+        : value;
+      return h("div", { class: className }, h("dt", {}, labels[key]),
+        h("dd", {}, display || h("span", { class: "muted" }, labels.empty)));
+    }
+    const attrs = {
+      id: `e-decision-${key}`,
+      maxlength: maxLength,
+      oninput: (event) => { decision[key] = event.target.value; touch(); },
+    };
+    const input = multiline ? h("textarea", { ...attrs, rows: 3 }) : h("input", { ...attrs, type });
+    input.value = value;
+    return h("label", { class: className }, labels[key], input);
+  });
+  return h("section", { id: "sec-decision", class: "dl-sec dl-decision", lang: language, "aria-labelledby": "decision-title" },
+    h("h3", { id: "decision-title" }, labels.heading),
+    editable ? h("p", { class: "muted small" }, labels.draftHelp) : null,
+    issues.map((issue) => h("p", { class: issue.severity === "error" ? "dl-warn" : "dl-note" }, issue.message)),
+    h(editable ? "div" : "dl", { class: "dl-decision-fields" }, fields));
+}
+
 function renderEditor() {
   const rec = state.rec, el = $("editor");
   clear(el);
@@ -409,7 +496,10 @@ function renderEditor() {
     if (copy) showReport(copy);
   } }, "Dupliquer"));
   if ((EDIT.has(state.role) || VALIDATE.has(state.role)) && ["draft", "validated"].includes(rec.status)) actions.push(h("button", { type: "button", class: "btn", onclick: () => confirm("Archiver ce document ?") && transition("archive", false) }, "Archiver"));
-  const wm = rec.status === "validated" || rec.status === "archived" ? "" : " Brouillon : le fichier porte le filigrane NON VALIDÉ.";
+  const archivedDraft = rec.status === "archived" && m.decision && !rec.validated_at;
+  const archiveWatermark = archivedDraft ? " Le fichier porte le filigrane NON VALIDÉ." : "";
+  const wm = rec.status === "validated" || rec.status === "archived"
+    ? archiveWatermark : " Brouillon : le fichier porte le filigrane NON VALIDÉ.";
   const exports = [
     h("button", { type: "button", class: "btn", disabled: state.caps && !state.caps.pdf, title: state.caps?.pdf ? `Télécharger le PDF.${wm}` : "PDF indisponible : installer reportlab (pip install reportlab). Utilisez l'export HTML puis Imprimer.", onclick: () => download("pdf") }, "Télécharger PDF"),
     h("button", { type: "button", class: "btn", title: `Document Word.${wm}`, onclick: () => download("docx") }, "Word (.docx)"),
@@ -421,6 +511,7 @@ function renderEditor() {
       rec.validated_by ? h("span", { class: "muted" }, `· validé par ${rec.validated_by}, ${fmtDate(rec.validated_at)}`) : null, h("span", { class: "tag t-todo", id: "dirty", hidden: !state.dirty }, "modifications non enregistrées")),
     h("label", { class: "dl-title" }, "Titre ", h("input", { id: "e-title", value: work.title, maxlength: 300, disabled: !editable, oninput: (e) => { work.title = e.target.value; touch(); } })),
     m.demo ? h("p", { class: "dl-warn" }, "Données fictives de démonstration : filigrane maintenu sur tous les exports.") : null,
+    m.decision ? decisionView(m.decision, rec.language, editable) : null,
     rec.warnings.map((w) => h("p", { class: "dl-note" }, w)),
     rec.status !== "draft" ? h("p", { class: "dl-note" }, "Document verrouillé : pour le modifier, le rejeter (validateur) ou le dupliquer.") : null,
     h("details", {}, h("summary", {}, "Informations du document"), h("div", { class: "dl-info" }, field("e-analyst", "Analyste ", "analyst"), field("e-org", "Organisation ", "organization"), field("e-recipient", "Destinataire ", "recipient"), h("label", {}, "Confidentialité ", cls))),

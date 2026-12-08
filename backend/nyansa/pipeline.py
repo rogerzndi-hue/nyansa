@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -65,7 +66,7 @@ def url_date(url: str | None) -> datetime | None:
 
 
 
-def process_document(store: StoreProtocol, doc: RawDocument) -> Outcome:
+def process_document(store: StoreProtocol, doc: RawDocument, *, within_transaction: bool = False) -> Outcome:
     source = store.get_source(doc.source_id)
     if source is None:
         raise ValueError(f"Source inconnue : {doc.source_id!r}")
@@ -130,12 +131,12 @@ def process_document(store: StoreProtocol, doc: RawDocument) -> Outcome:
                     title=doc.title,
                     summary=_summary(doc.text, doc.title),
                     language=doc.language,
-                    refs=[store.source_ref(doc)],
+                    refs=[],
                     evidence=classification.evidence,
                 )
 
     # 3. Persistance atomique : document et événement ensemble.
-    with store.transaction():
+    with (nullcontext() if within_transaction else store.transaction()):
         if not store.add_document(doc):
             return Outcome("duplicate", doc.id)
 
@@ -145,6 +146,14 @@ def process_document(store: StoreProtocol, doc: RawDocument) -> Outcome:
                 doc.id,
                 reason=doc.reject_reason,
             )
+
+        stored_doc = store.get_document(doc.id)
+        if stored_doc is None:
+            raise RuntimeError(
+                "Document accepte mais introuvable dans le magasin"
+            )
+
+        candidate.refs = [store.source_ref(stored_doc)]
 
         event, created = store.register_event(candidate)
 

@@ -97,6 +97,7 @@ def create_runtime(
     alert_rules_path: str | Path | None,
     watches_path: str | Path | None,
     demo_store_factory: Callable[[], InMemoryStore],
+    decision_access: Callable[[], bool] | None = None,
 ) -> NyansaRuntime:
     """Construit et restaure les composants, sans démarrer de serveur ni de thread."""
 
@@ -124,7 +125,8 @@ def create_runtime(
     alerts = AlertCenter(
         rules,
         data_path / "alerts.json" if live_mode else None,
-        external=live_mode,
+        external=False,
+        verified_only=live_mode,
     )
 
     archive: DocumentArchive | None = None
@@ -159,10 +161,10 @@ def create_runtime(
     else:
         store = demo_store_factory()
         load_demo_social(store, watches)
-        alerts.collect(store)
 
     reports = ReportStore(
-        data_path / "reports.json" if live_mode else None
+        data_path / "reports.json" if live_mode else None,
+        decision_access=decision_access,
     )
 
     return NyansaRuntime(

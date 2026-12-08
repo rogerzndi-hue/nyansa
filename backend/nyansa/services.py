@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 from .classify import EVENT_TYPE_LABELS_FR
 from .countries import COUNTRIES_BY_ISO, RATED_COUNTRIES
-from .models import Event, RawDocument
+from .models import Event, RawDocument, Source, SourceRef
 from .pipeline import Outcome, process_document
 from .scoring import CountryRisk, ScoringConfig, compute_country_risk
 from .store_protocol import StoreProtocol
@@ -20,8 +21,19 @@ def safe_url(url: str | None) -> str | None:
     """Les liens viennent de flux externes : seuls http(s) sont exposés (jamais javascript:, data:…)."""
     if not url:
         return None
-    parsed = urlparse(url.strip())
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return None
     return url.strip() if parsed.scheme in ("http", "https") and parsed.netloc else None
+
+
+def media_publisher(ref: SourceRef, source: Source | None) -> str | None:
+    if source is None or source.kind != "rss" or source.channel != "media" or ref.social:
+        return None
+    link = safe_url(source.url)
+    hostname = urlparse(link).hostname if link else None
+    return ref.publisher_id or source.publisher_id or (hostname.removeprefix("www.") if hostname else None)
 
 
 def event_sources(e: Event, store: StoreProtocol | None) -> list[dict]:
@@ -36,11 +48,31 @@ def event_sources(e: Event, store: StoreProtocol | None) -> list[dict]:
             "channel": source.channel if source else "media",
             "reliability": ref.reliability,
             "url": safe_url(doc.url) if doc else None,
+            "media_publisher": media_publisher(ref, source),
         })
     return out
 
 
+def linked_media_publisher_count(sources: Iterable[dict]) -> int:
+    """Compte les éditeurs attribués sans ambiguïté aux liens originaux.
+
+    La validation des alertes relève des règles du moteur d'alertes.
+    """
+    publishers_by_url: dict[str, set[str]] = defaultdict(set)
+    for source in sources:
+        publisher = source.get("media_publisher")
+        url = safe_url(source.get("url"))
+        if publisher and url:
+            publishers_by_url[url].add(publisher)
+    return len({
+        next(iter(publishers))
+        for publishers in publishers_by_url.values()
+        if len(publishers) == 1
+    })
+
+
 def event_to_dict(e: Event, store: StoreProtocol | None = None) -> dict:
+    sources = event_sources(e, store)
     return {
         "id": e.id,
         "occurred_at": e.occurred_at,
@@ -62,7 +94,8 @@ def event_to_dict(e: Event, store: StoreProtocol | None = None) -> dict:
         "level_label": LEVEL_LABELS_FR[e.level],
         "source_count": e.source_count,
         "evidence": list(e.evidence),
-        "sources": event_sources(e, store),
+        "media_publisher_count": linked_media_publisher_count(sources),
+        "sources": sources,
     }
 
 
@@ -103,11 +136,18 @@ def risk_map(
     )
 
 
-def risk_to_dict(r: CountryRisk) -> dict:
+def risk_to_dict(r: CountryRisk, store: StoreProtocol | None = None) -> dict:
     d = asdict(r)
     d["level_label"] = LEVEL_LABELS_FR[r.level]
     d["country_name"] = COUNTRIES_BY_ISO[r.iso3].name_fr
     d["region"] = COUNTRIES_BY_ISO[r.iso3].region.value
+    events_by_id = (
+        {event.id: event for event in store.events(country=r.iso3)}
+        if store is not None and r.contributions else {}
+    )
+    for contribution in d["contributions"]:
+        event = events_by_id.get(contribution["event_id"])
+        contribution["sources"] = event_sources(event, store) if event is not None else []
     return d
 
 
@@ -121,10 +161,32 @@ def coverage_report(store: StoreProtocol, as_of: datetime | None = None, window_
     routed = sum(1 for d in docs if d.routing_status == "routed")
 
     sources_by_country: dict[str, set[str]] = {c.iso3: set() for c in RATED_COUNTRIES}
+    media_by_country: dict[str, set[str]] = {c.iso3: set() for c in RATED_COUNTRIES}
+    configured_by_country: Counter[str] = Counter()
+    feeds_with_articles: dict[str, set[str]] = {c.iso3: set() for c in RATED_COUNTRIES}
+    sources = {source.id: source for source in store.sources()}
+    scopes = {}
+    for source in sources.values():
+        if source.active and source.kind == "rss" and source.channel == "media" and source.country_iso3 in media_by_country:
+            configured_by_country[source.country_iso3] += 1
+            scopes[source.id] = source.country_iso3
+    recent_linked = set()
+    for doc in docs:
+        published = doc.published_at
+        if published is None or published.utcoffset() is None or not start <= published <= as_of or not safe_url(doc.url):
+            continue
+        recent_linked.add(doc.id)
+        country = scopes.get(doc.source_id)
+        if country:
+            feeds_with_articles[country].add(doc.source_id)
     events_by_region: Counter[str] = Counter()
     for e in store.events(since=start):
         if e.country_iso3 in sources_by_country:
             sources_by_country[e.country_iso3].update(r.source_id for r in e.refs)
+            for ref in e.refs:
+                publisher = media_publisher(ref, sources.get(ref.source_id))
+                if publisher and ref.document_id in recent_linked:
+                    media_by_country[e.country_iso3].add(publisher)
         events_by_region[COUNTRIES_BY_ISO[e.country_iso3].region.value] += 1
 
     return {
@@ -135,5 +197,14 @@ def coverage_report(store: StoreProtocol, as_of: datetime | None = None, window_
         "countries_without_events": sorted(i for i, s in sources_by_country.items() if not s),
         "countries_single_source": sorted(i for i, s in sources_by_country.items() if len(s) == 1),
         "events_by_region": dict(events_by_region),
+        "last_collected_at": max(d.fetched_at for d in docs).isoformat() if docs else None,
+        "country_media": {
+            iso: {
+                "publishers_observed": len(publishers),
+                "feeds_configured": configured_by_country[iso],
+                "feeds_with_articles": len(feeds_with_articles[iso]),
+            }
+            for iso, publishers in media_by_country.items()
+        },
         "note": "Un pays sans événement n'est pas nécessairement sans risque : c'est d'abord un signal de couverture.",
     }

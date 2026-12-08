@@ -104,9 +104,40 @@ class BuilderTest(unittest.TestCase):
         r = build_report(self.store, params(), NOW)
         by_text = {b["text"]: b for s in r["sections"] for b in s["blocks"] if b["kind"] == "fact"}
         status = {k.split(". ")[1].split(" [")[0]: v["status"] for k, v in by_text.items()}
-        self.assertEqual(status["Attaque terroriste à Bamako, au Mali"], "confirmed")  # 2 médias
+        self.assertEqual(status["Attaque terroriste à Bamako, au Mali"], "media_crosscheck")
         self.assertEqual(status["Attaque terroriste signalée à Niamey, au Niger"], "unconfirmed_social")
-        self.assertEqual(status["Grève générale à Lagos, au Nigeria"], "single_source")  # 1 média + 1 réseau : pas confirmé
+        self.assertEqual(status["Grève générale à Lagos, au Nigeria"], "one_media_publisher")
+
+    def test_daily_and_weekly_review_separate_criticality_from_evidence(self):
+        by_country = {e.country_iso3: e for e in self.store.events()}
+        by_country["NER"].probability_override = 5
+        for template_id in ("daily_brief", "weekly_report"):
+            for language, title in (("fr", "Événements prioritaires à examiner"), ("en", "Priority events for review")):
+                with self.subTest(template_id=template_id, language=language):
+                    report = build_report(self.store, params(template_id=template_id, language=language, sections=["priority_alerts"]), NOW)
+                    priority = report["sections"][0]
+                    self.assertEqual(priority["title"], title)
+                    blocks = [b for b in priority["blocks"] if b.get("event_id")]
+                    self.assertEqual({b["event_id"]: b["status"] for b in blocks}, {
+                        by_country["MLI"].id: "media_crosscheck",
+                        by_country["NER"].id: "unconfirmed_social",
+                    })
+                    self.assertTrue(all(b["kind"] == "computed" and b["refs"] for b in blocks))
+
+    def test_priority_review_empty_for_moderate_events(self):
+        report = build_report(self.store, params(template_id="daily_brief", countries=["NGA"], sections=["priority_alerts"]), NOW)
+        self.assertTrue(report["event_ids"])
+        self.assertEqual(len(report["sections"][0]["blocks"]), 1)
+        self.assertIn("criticité estimée élevée ou critique", report["sections"][0]["blocks"][0]["text"])
+
+    def test_shared_article_link_cannot_corroborate_a_priority_event(self):
+        event = next(e for e in self.store.events() if e.country_iso3 == "MLI")
+        first, second = [self.store.get_document(ref.document_id) for ref in event.refs]
+        second.url = first.url
+        report = build_report(self.store, params(template_id="weekly_report", sections=["priority_alerts"]), NOW)
+        block = next(b for b in report["sections"][0]["blocks"] if b.get("event_id") == event.id)
+        self.assertEqual(block["status"], "insufficient_evidence")
+        self.assertEqual(len(block["refs"]), 1)
 
     def test_period_country_and_domain_filters(self):
         titles = lambda r: " ".join(b["text"] for s in r["sections"] for b in s["blocks"] if b["kind"] == "fact")  # noqa: E731
@@ -430,6 +461,39 @@ class ExportTest(unittest.TestCase):
         self.assertIn('href="https://m2.test/1"', out)  # lien légitime conservé
         self.assertIn("javascript:alert(1)</td>", out)  # lien dangereux affiché en texte brut, jamais cliquable
         self.assertIn('href="#src-1"', out)
+
+    def test_priority_review_label_and_evidence_survive_all_export_formats(self):
+        import io
+        import zipfile
+
+        from nyansa.deliverables.render import render_docx, render_html
+
+        report = build_report(self.store, params(template_id="weekly_report", language="en"), NOW)
+        report.update(id="weekly", status="draft", version=1, validated_by=None, validated_at=None)
+        section = next(s for s in report["sections"] if s["key"] == "priority_alerts")
+        labels = (section["title"], LABELS["en"]["media_crosscheck"])
+        html = render_html(report)
+        with zipfile.ZipFile(io.BytesIO(render_docx(report))) as archive:
+            document_xml = archive.read("word/document.xml").decode("utf-8")
+        for label in labels:
+            self.assertIn(label, html)
+            self.assertIn(label, document_xml)
+
+        try:
+            import pypdf
+            from nyansa.deliverables.pdf import render_pdf
+        except ImportError:
+            self.skipTest("reportlab ou pypdf absent")
+        pdf = pypdf.PdfReader(io.BytesIO(render_pdf(report)))
+        text = " ".join(" ".join(page.extract_text().split()) for page in pdf.pages)
+        for label in labels:
+            self.assertIn(label, text)
+
+        section["title"] = "Priority alerts"
+        next(b for b in section["blocks"] if b.get("event_id"))["status"] = "confirmed"
+        legacy_html = render_html(report)
+        self.assertIn("Priority alerts", legacy_html)
+        self.assertIn("Confirmed (2+ distinct sources)", legacy_html)
 
     def test_docx_is_valid_zip_of_wellformed_xml(self):
         import io

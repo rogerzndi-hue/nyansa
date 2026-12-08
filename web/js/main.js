@@ -4,12 +4,19 @@ import { LEVELS, levelOf } from "./levels.js";
 import { ATTRIBUTION } from "./mercator.js";
 import { createMap } from "./map.js";
 import { BORDERS_ATTRIBUTION, loadBordersProgressive } from "./borders.js";
+import { renderRegionComparison } from "./region-comparison.js";
+import { automaticCheckTime, groupAlerts, nextAlertCheck } from "./alert-review.js";
 
 const EV_PAGE = 40;
 const EVENT_LIMIT = 500;
-const state = { alerts: [], alertsExternal: false, showAcked: false, risk: [], events: [], meta: null, region: "", country: "", domain: "", channel: "", evLimit: EV_PAGE, sig: "", selected: null, byIso: {}, mode: "sat", map: null, borders: undefined, tileNote: null, eventsPending: false, eventsError: false };
+const ALERT_LIMIT = 100;
+const ALERTS_SHOWN = 30;
+const state = { alerts: [], alertsExternal: false, alertsStale: false, showAcked: false, showAllAlerts: false, risk: [], events: [], meta: null, region: "", country: "", domain: "", channel: "", evLimit: EV_PAGE, sig: "", selected: null, byIso: {}, mode: "sat", map: null, borders: undefined, tileNote: null, eventsPending: false, eventsError: false };
 let eventRequest = 0;
+let alertRevision = 0;
 let coverageSignature = "";
+let countryCoverage;
+let comparisonState;
 let sourceRefresh;
 const $ = (id) => document.getElementById(id);
 const fmtDate = (iso) => new Date(iso).toLocaleDateString("fr-FR", { day: "2-digit", month: "short" });
@@ -38,7 +45,7 @@ function sourceLinks(sources) {
     const label = links.length > 1 ? shortName(s.source_name) : social ? "Post" : "Lire";
     return h("a", {
       class: social ? "btn btn-social" : "btn", href: s.url, target: "_blank", rel: "noopener noreferrer",
-      title: `${verb} — ${s.source_name ?? s.source_id}${social ? " (non vérifiée)" : ""}`,
+      title: `${verb} — ${s.source_name ?? s.source_id}${s.reliability ? ` · fiabilité ${s.reliability}` : ""}${social ? " (non vérifiée)" : ""}`,
       "aria-label": `${verb} : ${s.source_name ?? s.source_id}`,
     }, `${label} ↗`);
   }));
@@ -51,38 +58,109 @@ const channelTag = (e) => { const t = CHANNEL_TAGS[channelOf(e)]; return t ? h("
 
 const fmtDateTime = (iso) => new Date(iso).toLocaleString("fr-FR", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
 
+function alertInScope(a) {
+  return (!state.country || a.country === state.country)
+    && (!state.region || (a.region ?? state.byIso[a.country]?.region) === state.region)
+    && (!state.domain || a.domain === state.domain);
+}
+
+function alertContextUrl(a) {
+  const params = new URLSearchParams({ country: a.country, domain: a.domain });
+  if (state.mode === "map") params.set("map", "map");
+  return `index.html?${params}#events-title`;
+}
+
+function alertBrief(a, notices, hasScope) {
+  const [latest, previous] = notices;
+  let change = a.reason === "escalation" ? "Niveau de criticité estimé relevé." : "Nouveau signalement dans NYANSA.";
+  if (previous) {
+    change = Number.isFinite(previous.criticality) && Number.isFinite(latest.criticality)
+      && previous.criticality !== latest.criticality
+      ? `Criticité estimée des deux derniers signalements · ${previous.criticality} puis ${latest.criticality} sur 25.`
+      : "Plusieurs signalements rapprochés pour ce sujet.";
+  }
+  const scope = hasScope ? (alertInScope(a) ? "Dans votre sélection" : "Hors de votre sélection") : "Zone et thème du signalement";
+  const checkTime = automaticCheckTime(a);
+  return h("dl", { class: "al-brief" },
+    h("div", { class: "al-brief-change" }, h("dt", {}, "Ce qui a changé"), h("dd", {}, change)),
+    h("div", { class: "al-brief-scope" }, h("dt", {}, "Pourquoi l’examiner"),
+      h("dd", {}, `${scope} · ${a.country_name} · ${a.domain_label}. Impact pour votre organisation à confirmer.`)),
+    h("div", { class: "al-brief-next" }, h("dt", {}, "Prochaine vérification suggérée"), h("dd", {}, nextAlertCheck(a.domain))),
+    h("div", { class: "al-brief-check" }, h("dt", {}, "Recoupement automatique à l’émission"),
+      h("dd", {}, checkTime ? h("time", { datetime: a.created_at }, checkTime) : "Horodatage indisponible.",
+        checkTime ? " · Vérification humaine non renseignée." : "")));
+}
+
+function alertHistory(primary, notices, open) {
+  if (notices.length < 2) return null;
+  return h("details", { class: "al-history" },
+    h("summary", {}, `${notices.length} signalements liés · ${open} à acquitter`),
+    h("ul", {}, notices.map((notice) => h("li", {},
+      h("span", {}, `${fmtDateTime(notice.created_at)} · ${notice.level_label} · ${notice.title}`),
+      notice.id === primary.id ? h("small", { class: "muted" }, "Affiché ci-dessus")
+        : notice.status === "new"
+          ? h("button", { type: "button", class: "btn ack", onclick: (e) => ackAlert(notice.id, e.currentTarget) }, "Acquitter ce signalement")
+          : h("small", { class: "muted" }, `Acquitté par ${notice.acked_by}`)))));
+}
+
 function renderAlerts() {
   const open = state.alerts.filter((a) => a.status === "new");
-  const rank = { critical: 3, high: 2, moderate: 1, low: 0 };
-  const shown = state.alerts.filter((a) => state.showAcked || a.status === "new")
-    .sort((a, b) => (a.status === "new") !== (b.status === "new") ? (a.status === "new" ? -1 : 1)
-      : rank[b.level] - rank[a.level] || b.created_at.localeCompare(a.created_at)) // à traiter d'abord, puis gravité, puis récence
-    .slice(0, 30);
-  $("al-sub").textContent = `· ${open.length} à traiter`;
+  const labels = [state.meta.regions[state.region], state.byIso[state.country]?.country_name, state.meta.domains[state.domain]].filter(Boolean);
+  const hasScope = labels.length > 0;
+  const useScope = hasScope && !state.showAllAlerts;
+  const scoped = useScope ? state.alerts.filter(alertInScope) : state.alerts;
+  const scopedOpen = scoped.filter((a) => a.status === "new");
+  const eligible = groupAlerts(scoped).filter((group) => state.showAcked || group.open);
+  const grouped = eligible.some((group) => group.notices.length > 1);
+  const shownGroups = Math.min(eligible.length, ALERTS_SHOWN);
+  const toggle = $("al-scope-toggle");
+  toggle.hidden = !hasScope || state.meta.demo || !state.alertsData;
+  toggle.textContent = state.showAllAlerts ? "Revenir à la sélection" : "Voir toutes les alertes";
+  $("al-sub").textContent = state.alertsData
+    ? (useScope ? `· ${scopedOpen.length} à traiter dans la sélection · ${open.length} toutes zones` : `· ${open.length} à traiter`)
+      + (grouped ? ` · ${shownGroups} ${shownGroups === 1 ? "sujet affiché" : "sujets affichés"}` : "")
+    : "";
+  const outsideCritical = useScope ? open.filter((a) => a.level === "critical" && !alertInScope(a)).length : 0;
+  const scopeNote = $("al-scope");
+  scopeNote.hidden = state.meta.demo || !state.alertsData;
+  scopeNote.replaceChildren(
+    useScope ? `Périmètre des alertes · ${labels.join(" · ")}` : "Périmètre des alertes · tous les pays et thèmes",
+    ...(outsideCritical ? [" · ", h("strong", { class: "warn-text" },
+      `${outsideCritical} ${outsideCritical === 1 ? "alerte critique" : "alertes critiques"} hors sélection`)] : []),
+    ...(state.alertsStale ? [" · ", h("strong", { class: "warn-text" }, "Dernière liste reçue. L’actualisation des alertes a échoué.")] : []));
+
   const list = $("al-list");
   clear(list);
-  if (!shown.length) list.append(h("li", { class: "muted" }, state.meta.demo
+  if (!eligible.length) list.append(h("li", { class: "muted" }, state.meta.demo
     ? "Alertes réelles indisponibles en démonstration."
     : !state.alertsData ? "Le service d’alertes est momentanément indisponible."
-      : "Aucune alerte réelle répondant aux critères de vérification."));
-  for (const a of shown) {
+      : useScope ? "Aucune alerte à afficher dans la sélection."
+        : state.showAcked ? "Aucune alerte à afficher." : "Aucune alerte à traiter."));
+  const old = Date.now() - 48 * 60 * 60 * 1000;
+  for (const { primary: a, notices, open: groupOpen } of eligible.slice(0, ALERTS_SHOWN)) {
     const unconfirmed = a.verification === "unconfirmed_social";
     list.append(h("li", { class: `al-item lv-${a.level}${a.status === "ack" ? " ack" : ""}` },
       badge(a.level, a.level_label),
       h("div", {},
         h("div", { class: "al-title" }, `${a.country_name} — ${a.title}`),
-        h("div", { class: "muted small" }, `${a.domain_label} · publiée ${fmtDateTime(a.event_time)} · détectée ${fmtDateTime(a.created_at)}`),
+        h("div", { class: "muted small" }, `${a.domain_label} · ${a.published_sources_verified ? "publication de référence" : "date de l’événement"} ${fmtDateTime(a.event_time)} · alerte émise ${fmtDateTime(a.created_at)}`),
         a.reason === "escalation" ? h("span", { class: "tag warn" }, "Escalade : niveau relevé") : null,
-        h("span", { class: unconfirmed ? "tag warn" : "tag" }, a.verification_label)),
+        a.status === "new" && Date.parse(a.created_at) < old ? h("span", { class: "tag warn" }, "Ouverte depuis plus de 48 h") : null,
+        h("span", { class: unconfirmed ? "tag warn" : "tag" }, a.verification_label),
+        a.level === "critical" || a.level === "high" ? alertBrief(a, notices, hasScope) : null,
+        alertHistory(a, notices, groupOpen)),
       h("div", { class: "al-act" },
         sourceLinks(a.sources.map((s) => ({ ...s, source_name: s.name }))),
+        h("a", { class: "btn", href: alertContextUrl(a) }, "Contexte du pays"),
         h("a", { class: "muted small", href: a.map_url, target: "_blank", rel: "noopener noreferrer", title: "Recherche du pays sur OpenStreetMap : localisation approximative" }, "Carte ↗"),
         a.status === "new"
           ? h("button", { type: "button", class: "btn ack", onclick: (e) => ackAlert(a.id, e.currentTarget) }, "Acquitter")
           : h("span", { class: "muted small" }, `Acquittée par ${a.acked_by}`))));
   }
   $("al-note").textContent = state.meta.demo ? "" :
-    "Une alerte exige deux éditeurs distincts et des articles datés des 48 dernières heures."
+    "À sa création, une alerte exige deux éditeurs distincts et des articles datés des 48 dernières heures. L’acquittement indique une prise de connaissance."
+    + (eligible.length > ALERTS_SHOWN ? ` Les ${ALERTS_SHOWN} premiers sujets sont affichés.` : "")
+    + (state.alerts.length >= ALERT_LIMIT ? ` Les compteurs portent sur les ${ALERT_LIMIT} alertes chargées.` : "")
     + (state.alertsExternal ? " Des notifications externes peuvent être envoyées selon les règles." : "");
 }
 
@@ -91,6 +169,8 @@ async function ackAlert(id, button) {
   try {
     const done = await api.ackAlert(id);
     state.alerts = state.alerts.map((a) => (a.id === done.id ? done : a));
+    if (state.alertsData) state.alertsData = { ...state.alertsData, alerts: state.alerts };
+    alertRevision += 1;
     renderAlerts();
   } catch (err) {
     button.disabled = false;
@@ -186,6 +266,8 @@ async function renderCoverage() {
     const signature = JSON.stringify([byCountry, data.last_collected_at]);
     if (signature === coverageSignature) return;
     coverageSignature = signature;
+    countryCoverage = data;
+    renderComparison();
     const observedFor = ({ iso3 }) => byCountry[iso3]?.publishers_observed ?? 0;
     const countries = [...state.risk].sort((a, b) => observedFor(a) - observedFor(b)
       || a.country_name.localeCompare(b.country_name, "fr"));
@@ -204,14 +286,36 @@ async function renderCoverage() {
       h("p", {}, h("strong", {}, `${observed}/${countries.length}`), " pays avec au moins un article exploité et daté",
         ` · ${multiple} avec au moins deux éditeurs observés · ${targeted} ciblés par un flux configuré`),
       h("p", { class: "muted small" }, "Le pays ciblé par un flux peut différer du pays où se déroule l’événement. Deux éditeurs observés peuvent avoir traité des événements différents."),
-      data.last_collected_at ? h("p", { class: "muted small" }, `Derniers articles en base collectés le ${fmtDateTime(data.last_collected_at)}.`) : null,
+      ...(data.last_collected_at ? [h("p", { class: "muted small" }, `Derniers articles en base collectés le ${fmtDateTime(data.last_collected_at)}.`)] : []),
       h("details", { open }, h("summary", {}, "Voir la couverture des pays"),
         h("div", { class: "table-wrap coverage-countries" },
           h("table", {}, h("thead", {}, h("tr", {}, header.map((label) => h("th", { scope: "col" }, label)))),
             h("tbody", {}, rows)))));
   } catch {
-    if (!coverageSignature) target.textContent = "Couverture momentanément indisponible.";
+    if (!coverageSignature) {
+      target.textContent = "Couverture momentanément indisponible.";
+      countryCoverage = null;
+      renderComparison();
+    }
   }
+}
+
+function renderComparison() {
+  const region = state.region || state.byIso[state.country]?.region || "";
+  if (comparisonState?.region === region && comparisonState.risk === state.risk
+      && comparisonState.coverage === countryCoverage) return;
+  comparisonState = { region, risk: state.risk, coverage: countryCoverage };
+  renderRegionComparison($("region-comparison"), {
+    ...comparisonState,
+    demo: state.meta.demo,
+    regionLabel: state.meta.regions[region],
+    onSelectCountry: (iso3) => {
+      select(iso3, { focus: true });
+      const heading = $("detail").querySelector("h2");
+      heading?.setAttribute("tabindex", "-1");
+      heading?.focus();
+    },
+  });
 }
 
 function renderLegend() {
@@ -262,6 +366,8 @@ function renderDetail() {
     h("h2", {}, r.country_name, " ", badge(r.event_count ? r.level : "none", r.event_count ? r.level_label : "Aucune donnée")),
     h("div", { class: "score" }, String(Math.round(r.score)), h("span", { class: "muted small" }, " / 100 · score global")),
     h("p", { class: "muted small" }, `Tendance 30 j : ${r.trend_30d >= 0 ? "+" : ""}${Math.round(r.trend_30d)} · confiance ${({ low: 'faible', medium: 'moyenne', high: 'élevée' })[r.confidence] ?? r.confidence} · ${r.source_count} source(s), ${r.language_count} langue(s)`),
+    h("p", {}, h("a", { class: "btn", href: `deliverables.html?new=executive_brief&country=${encodeURIComponent(r.iso3)}` },
+      "Préparer une note pour décideur")),
   );
   for (const [d, label] of Object.entries(state.meta.domains)) {
     const v = r.domain_scores[d] ?? 0;
@@ -271,8 +377,15 @@ function renderDetail() {
   el.append(h("h2", {}, "Contributions au score"));
   if (!r.contributions.length) el.append(h("p", { class: "muted" }, "Aucun événement dans la fenêtre d'analyse."));
   for (const c of r.contributions) {
-    const ev = state.events.find((e) => e.id === c.event_id);
-    el.append(h("div", { class: "row contrib" }, h("span", {}, c.title), sourceLinks(ev?.sources), h("span", { class: "muted" }, `+${c.points.toFixed(1)}`)));
+    const sources = c.sources ?? [];
+    const withLink = sources.filter((source) => source.url);
+    const noLink = sources.filter((source) => !source.url);
+    const evidence = h("div", { class: "contrib-evidence" },
+      withLink.length ? sourceLinks(withLink) : null,
+      noLink.length ? h("small", { class: "muted evid" },
+        `Lien indisponible · ${[...new Set(noLink.map((source) => source.source_name ?? source.source_id))].join(", ")}`) : null,
+      !sources.length ? h("small", { class: "muted evid" }, "Source indisponible pour cette contribution.") : null);
+    el.append(h("div", { class: "row contrib" }, h("span", {}, c.title), evidence, h("span", { class: "muted" }, `+${c.points.toFixed(1)}`)));
   }
 }
 
@@ -290,9 +403,9 @@ function renderEvents() {
         h("summary", {}, "Résumé"), h("p", {}, e.summary)) : null),
     h("td", {}, state.meta.domains[e.domain], h("small", { class: "muted evid" }, e.event_type_label)),
     h("td", {}, e.admiralty, h("small", { class: "muted evid" },
-      e.media_publisher_count > 1 ? `${e.media_publisher_count} éditeurs liés`
-        : e.media_publisher_count === 1 ? "Un éditeur lié · à recouper"
-          : "Aucun éditeur avec lien")),
+      e.media_publisher_count > 1 ? `${e.media_publisher_count} éditeurs médias liés`
+        : e.media_publisher_count === 1 ? "Un seul éditeur média lié"
+          : "Aucun éditeur média comptabilisé")),
     h("td", { title: `Probabilité ${e.probability}/5 × impact ${e.impact}/5` }, badge(e.level, `${e.criticality}/25 ${e.level_label}`)),
     h("td", {}, sourceLinks(e.sources), h("a", { class: "btn btn-flash", href: `deliverables.html?new=flash_alert&country=${encodeURIComponent(e.country)}&start=${encodeURIComponent(String(e.occurred_at).slice(0, 10))}`, title: "Préparer une alerte flash à partir de cet événement" }, "Flash"))));
   if (!rows.length) {
@@ -404,15 +517,16 @@ async function refreshEvents() {
 }
 
 async function refreshDashboard() {
-  try {
-    const [risk, al] = await Promise.all([api.risk(), api.alerts({ limit: 100 }).catch(() => state.alertsData)]);
-    const sig = JSON.stringify([risk, al]);
-    if (sig !== state.sig) { // rien n'a changé : on évite de reconstruire carte, tableau et classement
-      Object.assign(state, { sig, risk, alertsData: al, alerts: state.meta.demo ? [] : al?.alerts ?? [],
-        alertsExternal: !!al?.external, byIso: Object.fromEntries(risk.map((r) => [r.iso3, r])) });
-      render();
-    }
-  } catch { /* on garde l'affichage actuel */ }
+  const revision = alertRevision;
+  const [riskResult, alertResult] = await Promise.allSettled([api.risk(), api.alerts({ limit: ALERT_LIMIT })]);
+  const risk = riskResult.status === "fulfilled" ? riskResult.value : state.risk;
+  const alertsStale = alertResult.status === "rejected";
+  const al = !alertsStale && revision === alertRevision ? alertResult.value : state.alertsData;
+  const sig = JSON.stringify([risk, al, alertsStale]);
+  if (sig === state.sig) return;
+  Object.assign(state, { sig, risk, alertsData: al, alerts: state.meta.demo ? [] : al?.alerts ?? [],
+    alertsExternal: !!al?.external, alertsStale, byIso: Object.fromEntries(risk.map((r) => [r.iso3, r])) });
+  render();
 }
 
 function refreshAll() {
@@ -426,7 +540,7 @@ function select(iso3, { focus = false } = {}) {
   renderMap(); renderDetail(); // le reste (KPI, tableau, classement) ne dépend pas de la sélection
   if (focus && state.map) state.map.focus(iso3);
 }
-function render() { renderAlerts(); renderKpis(); renderMap(); renderDetail(); renderEvents(); renderRanking(); }
+function render() { renderAlerts(); renderKpis(); renderMap(); renderDetail(); renderComparison(); renderEvents(); renderRanking(); }
 
 /** Vue partageable : ?region=WEST&domain=SEC#MLI (valeurs inconnues ignorées). */
 function applyUrlState() {
@@ -447,8 +561,9 @@ function applyUrlState() {
 async function main() {
   try {
     const [meta, risk] = await Promise.all([api.meta(), api.risk()]);
-    const al = meta.demo ? null : await api.alerts({ limit: 100 }).catch(() => null);
+    const al = meta.demo ? null : await api.alerts({ limit: ALERT_LIMIT }).catch(() => null);
     Object.assign(state, { meta, risk, eventsPending: true, alertsData: al, alerts: al?.alerts ?? [],
+      alertsStale: !meta.demo && !al,
       alertsExternal: !!al?.external, byIso: Object.fromEntries(risk.map((r) => [r.iso3, r])) });
     const banner = $("demo-banner");
     banner.hidden = false;
@@ -469,8 +584,9 @@ async function main() {
     loadBordersProgressive((b) => { state.borders = b; state.map?.setBorders(b); updateNote(); }) // 110 m puis 50 m
       .then((level) => { if (!level) { state.borders = null; updateNote(); } });
     await Promise.allSettled([refreshEvents(), renderCoverage(), renderSources()]);
-    state.sig = JSON.stringify([risk, al]);
+    state.sig = JSON.stringify([risk, al, state.alertsStale]);
     $("al-all").addEventListener("change", (e) => { state.showAcked = e.target.checked; renderAlerts(); });
+    $("al-scope-toggle").addEventListener("click", () => { state.showAllAlerts = !state.showAllAlerts; renderAlerts(); });
     renderRules();
     if (!meta.demo) { // pas de rafraîchissement en arrière-plan : onglet masqué = aucun appel
       setInterval(() => { if (!document.hidden) refreshAll(); }, 60_000);

@@ -29,8 +29,12 @@
     <section class="card alerts-card" id="alerts-card" aria-labelledby="alerts-title">
       <div class="map-head">
         <h2 id="alerts-title">Alertes <span class="muted" id="al-sub"></span></h2>
-        <label class="small muted"><input type="checkbox" id="al-all"> afficher les alertes acquittées</label>
+        <div class="al-head-actions">
+          <button type="button" class="btn" id="al-scope-toggle" hidden>Voir toutes les alertes</button>
+          <label class="small muted"><input type="checkbox" id="al-all"> afficher les alertes acquittées</label>
+        </div>
       </div>
+      <p class="muted small" id="al-scope" role="status"></p>
       <ul class="al-list" id="al-list"></ul>
       <p class="muted small" id="al-note"></p>
       <details class="small" id="al-rules"><summary>Règles d'alerte</summary><ul id="al-rules-list"></ul></details>
@@ -40,6 +44,8 @@
       <h2 id="coverage-title">Couverture de la veille <span class="muted" id="coverage-window"></span></h2>
       <div id="coverage" aria-live="polite"><p class="muted">Chargement de la couverture…</p></div>
     </section>
+
+    <section class="card comparison-card" id="region-comparison" aria-label="Comparaison régionale"></section>
 
     <section class="card map-card">
       <div class="map-head">
@@ -64,8 +70,8 @@
 
     <aside class="card detail" id="detail" aria-live="polite"></aside>
 
-    <section class="card events-card">
-      <h2>Événements récents <span class="muted" id="ev-sub"></span></h2>
+    <section class="card events-card" aria-labelledby="events-title">
+      <h2 id="events-title" tabindex="-1">Événements récents <span class="muted" id="ev-sub"></span></h2>
       <details class="muted small quality-key"><summary>Lire les indices de fiabilité</summary>
         <p>La lettre (A à F) décrit la fiabilité de la source. Le chiffre (1 à 6) estime la crédibilité de l’information. La criticité combine la probabilité et l’impact estimés, chacun sur 5.</p>
       </details>

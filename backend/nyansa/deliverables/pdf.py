@@ -13,7 +13,7 @@ from functools import lru_cache
 from xml.sax.saxutils import escape
 
 from .catalog import LABELS
-from .render import clean, cover_rows, safe_url, status_label, template_title, watermark
+from .render import clean, cover_rows, decision_summary, safe_url, status_label, template_title, watermark
 
 
 class PdfUnavailable(RuntimeError):
@@ -69,6 +69,7 @@ def render_pdf(report: dict, logo_path: str | None = None) -> bytes:
 
     font, bold, italic, _ = _fonts()
     L = LABELS[report["language"]]
+    decision = decision_summary(report)
     navy, red, grey = colors.HexColor("#12203B"), colors.HexColor("#C0392B"), colors.HexColor("#566077")
     S = {
         "body": ParagraphStyle("body", fontName=font, fontSize=9.5, leading=13, spaceAfter=4, alignment=TA_LEFT),
@@ -83,6 +84,11 @@ def render_pdf(report: dict, logo_path: str | None = None) -> bytes:
         "sub": ParagraphStyle("sub", fontName=font, fontSize=13, leading=17, textColor=grey, spaceAfter=14 * mm),
         "warn": ParagraphStyle("warn", fontName=font, fontSize=9, leading=12, textColor=colors.HexColor("#7A4A00"), backColor=colors.HexColor("#FDF3E3"), borderPadding=5, spaceAfter=6),
     }
+    if decision:
+        S["brand"].spaceAfter = 3 * mm
+        S["title"].spaceBefore = 7 * mm
+        S["sub"].spaceAfter = 4 * mm
+        S["status"].spaceAfter = 2 * mm
     kind_color = {"fact": "#1F6F4A", "estimate": "#8A6A12", "hypothesis": "#7A3B8F", "computed": "#4A5A78"}
     wm = watermark(report)
     margin = 18 * mm
@@ -149,6 +155,12 @@ def render_pdf(report: dict, logo_path: str | None = None) -> bytes:
         ("FONT", (0, 0), (-1, -1), bold, 10), ("TEXTCOLOR", (0, 0), (-1, -1), red), ("BOX", (0, 0), (-1, -1), 1.5, red), ("LEFTPADDING", (0, 0), (-1, -1), 8), ("RIGHTPADDING", (0, 0), (-1, -1), 8)]), hAlign="LEFT"))
     story += [para(_txt(report["title"]), "title"), para(_txt(template_title(report)), "sub"),
               para(_txt(f'{L[report["status"]]} · {L["version"]} {report["version"]}'), "status")]
+    if decision:
+        heading, rows = decision
+        story.append(para(_txt(heading), "h1"))
+        for label, value in rows:
+            story.append(para(f"<b>{_txt(label)}</b>  {_txt(value)}"))
+        story.append(Spacer(1, 3 * mm))
     cover = Table([[para(f"<font color='#566077'>{_txt(k)}</font>"), para(_txt(v))] for k, v in cover_rows(report)], colWidths=[40 * mm, 110 * mm], hAlign="LEFT")
     cover.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("BOTTOMPADDING", (0, 0), (-1, -1), 1), ("TOPPADDING", (0, 0), (-1, -1), 1)]))
     story += [cover, Spacer(1, 10 * mm)]

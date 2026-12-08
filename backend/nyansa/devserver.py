@@ -404,7 +404,7 @@ def make_handler(
                     "regions": {r.value: REGION_LABELS_FR[r] for r in Region},
                 })
             if path == "/risk/countries":
-                return self._cached_json("risk", lambda: [services.risk_to_dict(r) for r in services.risk_map(store)])
+                return self._cached_json("risk", lambda: [services.risk_to_dict(r, store) for r in services.risk_map(store)])
             if path == "/events":
                 try:
                     domain = Domain(first("domain")) if first("domain") else None

@@ -25,6 +25,19 @@ class Source:
     publisher_id: str | None = None  # Identit? ?ditoriale commune ? plusieurs flux
 
 
+@dataclass(frozen=True)
+class DocumentEditorialMetadata:
+    """Metadonnees editoriales conservees avec le document."""
+
+    reliability: str
+    publisher_id: str | None
+    social: bool
+
+    reliability_provenance: str = "collected"
+    publisher_id_provenance: str = "collected"
+    social_provenance: str = "collected"
+
+
 @dataclass
 class RawDocument:
     source_id: str
@@ -39,6 +52,7 @@ class RawDocument:
     routing_status: str = "pending"  # pending | routed | unrouted
     reject_reason: str | None = None  # no_country | ambiguous_country | foreign_focus | stale | no_domain
     country_iso3: str | None = None
+    editorial_metadata: DocumentEditorialMetadata | None = None
 
 
 @dataclass(frozen=True)

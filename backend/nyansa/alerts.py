@@ -24,15 +24,18 @@ import ssl
 import threading
 import urllib.request
 import uuid
+from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
+from .classify import classify
 from .countries import COUNTRIES_BY_ISO
 from .deliverables.builder import event_status
+from .geo import extract_countries
 from .ingest import FeedError, _PublicRedirectHandler, _assert_public_url
 from .models import Event
 from .persistence import atomic_write_json
@@ -42,6 +45,12 @@ from .taxonomy import DOMAIN_LABELS_FR, LEVEL_LABELS_FR, REGION_LABELS_FR, Domai
 from .text import fold
 
 LEVEL_RANK = {"low": 0, "moderate": 1, "high": 2, "critical": 3}
+LIVE_ALERT_AGE = timedelta(hours=48)
+LIVE_ALERT_RELIABILITY = frozenset({"A", "B", "C"})
+LIVE_ALERT_VALIDATION_VERSION = 2
+RELAY_HOSTS = frozenset({
+    "allafrica.com", "news.google.com", "newsnow.co.uk", "reliefweb.int", "rss.app",
+})
 VERIFICATION_LABELS_FR = {
     "confirmed": "Confirmé (au moins 2 sources médias distinctes)",
     "single_source": "Source média unique : non recoupé",
@@ -52,6 +61,18 @@ MAX_ATTEMPTS = 3
 WEBHOOK_TIMEOUT_S = 10.0
 _HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _EMAIL = re.compile(r"^[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+$")
+_NON_INCIDENT_HEADLINES = re.compile(
+    r"^(?:africanews today|pix of the day|revue de presse|les titres de la semaine|"
+    r"news roundup|daily briefing|l essentiel de l actualite)\b"
+    r"|\b(?:l hebdo afrique|un an apres|deux ans apres|\d+ ans apres|"
+    r"one year after|two years after|\d+ years after)\b"
+    r"|\b(?:ebola free|declares? (?:the )?end of (?:the )?(?:ebola )?outbreak|"
+    r"fin (?:de l |d )epidemie)\b"
+    r"|\b(?:comparait devant la justice|juge a paris|au tribunal de paris|"
+    r"goes on trial|stand trial over)\b"
+    r"|\b(?:publie(?:ra)? les listes? de candidats|devoile les candidats|"
+    r"publishes? (?:the )?lists? of candidates|releases? (?:the )?candidate lists?)\b"
+)
 
 
 class RuleError(ValueError):
@@ -310,14 +331,125 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
+def _alert_link(url: str | None) -> tuple[str, str] | None:
+    """Identifie une publication sans distinguer ses variantes de suivi."""
+    try:
+        allowed = safe_url(url)
+        if not allowed:
+            return None
+        parsed = urlparse(allowed)
+        host = (parsed.hostname or "").rstrip(".").removeprefix("www.")
+        if not host or parsed.username or parsed.password:
+            return None
+    except ValueError:
+        return None
+    if any(host == relay or host.endswith(f".{relay}") for relay in RELAY_HOSTS):
+        return None
+    return host, parsed.path.rstrip("/")
+
+
+def _verified_alert_event(event: Event, store: StoreProtocol, now: datetime) -> Event | None:
+    """Retient les preuves récentes qui ont un éditeur et un contenu distincts."""
+    candidates = []
+    by_link, by_text = defaultdict(set), defaultdict(set)
+    cutoff = now - LIVE_ALERT_AGE
+    for ref in event.refs:
+        src = store.get_source(ref.source_id)
+        if (
+            src is None
+            or not src.active
+            or src.kind != "rss"
+            or src.channel != "media"
+            or ref.social
+            or ref.reliability not in LIVE_ALERT_RELIABILITY
+            or src.default_reliability not in LIVE_ALERT_RELIABILITY
+            or not isinstance(ref.publisher_id, str)
+            or not isinstance(src.publisher_id, str)
+        ):
+            continue
+        publisher = ref.publisher_id.strip().casefold()
+        if not publisher or publisher.startswith("relay-") or publisher != src.publisher_id.strip().casefold():
+            continue
+        doc = store.get_document(ref.document_id)
+        if (
+            doc is None
+            or doc.source_id != ref.source_id
+            or doc.country_iso3 != event.country_iso3
+            or doc.published_at is None
+        ):
+            continue
+        if doc.published_at.tzinfo is None or not cutoff <= doc.published_at <= now:
+            continue
+        metadata = doc.editorial_metadata
+        if metadata is None or any(origin.startswith("fallback_") for origin in (
+            metadata.publisher_id_provenance, metadata.reliability_provenance, metadata.social_provenance,
+        )):
+            continue
+        feed = _alert_link(src.url)
+        link = _alert_link(doc.url)
+        if feed is None or link is None or link == feed or not link[1]:
+            continue
+        description = fold(doc.text)
+        content = description or fold(doc.title)
+        candidates.append((ref, doc, publisher, link, content))
+        by_link[link].add(publisher)
+        by_text[content].add(publisher)
+
+    proofs_by_type = defaultdict(dict)
+    for ref, doc, publisher, link, content in candidates:
+        if len(by_link[link]) != 1 or len(by_text[content]) != 1:
+            continue
+        if _NON_INCIDENT_HEADLINES.search(fold(doc.title)):
+            continue
+        geography = extract_countries(doc.title)
+        if geography.primary != event.country_iso3 or geography.foreign_focus:
+            continue
+        # Le pays, le thème et le sous-type doivent être portés par le titre.
+        # Les détails de contexte dans le corps ne déclenchent pas l'alerte.
+        classification = classify(doc.title)
+        if (
+            classification is not None
+            and classification.domain == event.domain
+            and classification.impact >= 3
+        ):
+            proofs_by_type[classification.event_type].setdefault(publisher, (ref, doc, classification))
+    proofs = max(proofs_by_type.values(), key=len, default={})
+    if len(proofs) < 2:
+        return None
+    _, lead, lead_classification = next(iter(proofs.values()))
+    classifications = [classification for _, _, classification in proofs.values()]
+    return replace(
+        event,
+        title=lead.title,
+        summary=lead.text[:1000] or lead.title,
+        occurred_at=lead.published_at,
+        event_type=lead_classification.event_type,
+        secondary_domains=tuple(
+            domain for domain in lead_classification.secondary_domains
+            if all(domain in classification.secondary_domains for classification in classifications)
+        ),
+        impact=min(classification.impact for classification in classifications),
+        refs=[ref for ref, _, _ in proofs.values()],
+        probability_override=None,
+    )
+
+
+def _current_validation(alert: dict) -> bool:
+    return (
+        alert.get("published_sources_verified") is True
+        and alert.get("validation_version") == LIVE_ALERT_VALIDATION_VERSION
+    )
+
+
 class AlertCenter:
     def __init__(self, rules: list[Rule] | None = None, path: str | Path | None = None, *, webhook=post_webhook,
-                 email=send_email, external: bool = True) -> None:
+                 email=send_email, external: bool = True, verified_only: bool = False) -> None:
         self._lock = threading.RLock()
         self.rules = list(rules if rules is not None else DEFAULT_RULES)
         self._path = Path(path) if path else None
         self._webhook, self._email = webhook, email
-        self.external = external  # faux en démonstration : jamais de notification externe
+        self.external = external
+        self.verified_only = verified_only
         self._alerts: list[dict] = []
         self._seen: dict[str, int] = {}  # "règle|empreinte" -> rang de niveau déjà notifié
         if self._path and self._path.exists():
@@ -363,17 +495,28 @@ class AlertCenter:
                             "reliability": ref.reliability, "url": safe_url(doc.url) if doc else None})
         externals = ([{"channel": "webhook", "status": "pending", "attempts": 0}] if rule.webhook_url else []) \
             + ([{"channel": "email", "status": "pending", "attempts": 0}] if rule.emails else [])
+        disabled_message = (
+            "Notifications externes désactivées" if self.verified_only
+            else "mode démonstration : aucune notification externe"
+        )
         return {
             "id": uuid.uuid4().hex, "rule_id": rule.id, "rule_name": rule.name, "reason": reason,
             "created_at": _iso(now), "event_time": _iso(event.occurred_at), "event_id": event.id,
             "level": event.level, "level_label": LEVEL_LABELS_FR[event.level], "criticality": event.criticality,
             "title": event.title, "country": c.iso3, "country_name": c.name_fr, "region": c.region.value,
             "region_label": REGION_LABELS_FR[c.region], "domain": event.domain.value, "domain_label": DOMAIN_LABELS_FR[event.domain],
-            "verification": status, "verification_label": VERIFICATION_LABELS_FR[status], "sources": sources,
+            "verification": status,
+            "verification_label": (
+                "Recoupement automatique par au moins deux éditeurs distincts"
+                if self.verified_only else VERIFICATION_LABELS_FR[status]
+            ),
+            "published_sources_verified": self.verified_only,
+            **({"validation_version": LIVE_ALERT_VALIDATION_VERSION} if self.verified_only else {}),
+            "sources": sources,
             "map_url": f"https://www.openstreetmap.org/search?query={quote(c.name_en)}",  # pays seulement : localisation approximative
             "status": "new", "acked_by": None, "acked_at": None,
             "deliveries": [{"channel": "app", "status": "sent", "attempts": 1}] + (externals if self.external else
-                          [{**d, "status": "skipped", "error": "mode démonstration : aucune notification externe"} for d in externals]),
+                          [{**d, "status": "skipped", "error": disabled_message} for d in externals]),
         }
 
     def collect(self, store: StoreProtocol, now: datetime | None = None) -> list[dict]:
@@ -381,9 +524,18 @@ class AlertCenter:
         now = now or datetime.now(timezone.utc)
         created: list[dict] = []
         with self._lock:
-            for event in store.events():
-                status = event_status(event, store)
-                fp = fingerprint(event)
+            events = store.events(since=now - LIVE_ALERT_AGE) if self.verified_only else store.events()
+            for candidate in events:
+                fp = fingerprint(candidate)
+                if self.verified_only:
+                    event = _verified_alert_event(candidate, store, now)
+                    if event is None:
+                        continue
+                    status = "confirmed"
+                    fp = f"verified-v{LIVE_ALERT_VALIDATION_VERSION}|{fp}"
+                else:
+                    event = candidate
+                    status = event_status(event, store)
                 for rule in self.rules:
                     if not matches(rule, event, status):
                         continue
@@ -413,6 +565,8 @@ class AlertCenter:
 
     def deliver_pending(self, now: datetime | None = None) -> int:
         """Réserve les notifications sous verrou, puis les envoie hors verrou."""
+        if not self.external:
+            return 0
         now = now or datetime.now(timezone.utc)
         rules = {rule.id: rule for rule in self.rules}
         todo = []
@@ -427,11 +581,19 @@ class AlertCenter:
             ]
             budget = {}
             for alert in self._alerts:
+                if self.verified_only and (
+                    not _current_validation(alert)
+                    or alert["event_time"] < _iso(now - LIVE_ALERT_AGE)
+                ):
+                    continue
                 rule = rules.get(alert["rule_id"])
                 for delivery in alert["deliveries"]:
                     if (
                         rule is None
+                        or not rule.active
                         or delivery["channel"] == "app"
+                        or (delivery["channel"] == "webhook" and not rule.webhook_url)
+                        or (delivery["channel"] == "email" and not rule.emails)
                         or delivery["status"] not in ("pending", "deferred", "failed")
                         or delivery["attempts"] >= MAX_ATTEMPTS
                     ):
@@ -504,13 +666,19 @@ class AlertCenter:
     # --- consultation ---------------------------------------------------------------------------------------------
     def list(self, status: str | None = None, limit: int = 100) -> list[dict]:
         with self._lock:
-            items = [a for a in reversed(self._alerts) if status in (None, a["status"])]
+            items = [
+                a for a in reversed(self._alerts)
+                if status in (None, a["status"])
+                and (not self.verified_only or _current_validation(a))
+            ]
             return json.loads(json.dumps(items[:limit]))
 
     def acknowledge(self, alert_id: str, actor: str, now: datetime | None = None) -> dict:
         with self._lock:
             for a in self._alerts:
-                if a["id"] == alert_id:
+                if a["id"] == alert_id and (
+                    not self.verified_only or _current_validation(a)
+                ):
                     if a["status"] == "new":
                         a.update(status="ack", acked_by=actor, acked_at=_iso(now or datetime.now(timezone.utc)))
                         self._save()

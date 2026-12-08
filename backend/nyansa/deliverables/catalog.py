@@ -11,6 +11,23 @@ from dataclasses import dataclass
 LANGUAGES = ("fr", "en")
 DETAIL_LEVELS = {"brief": 5, "standard": 10, "full": 25}  # nombre maximal d'éléments par liste
 CLASSIFICATIONS = ("PUBLIC", "INTERNE", "CONFIDENTIEL", "RESTREINT")
+DECISION_FIELDS = {"proposal": 500, "owner": 120, "due_date": 10, "impact_if_deferred": 500}
+DECISION_LABELS = {
+    "fr": {
+        "heading": "Décision proposée",
+        "proposal": "Décision attendue",
+        "owner": "Responsable",
+        "due_date": "Échéance",
+        "impact_if_deferred": "Conséquences d’un report",
+    },
+    "en": {
+        "heading": "Proposed decision",
+        "proposal": "Decision requested",
+        "owner": "Owner",
+        "due_date": "Due date",
+        "impact_if_deferred": "Consequences of delay",
+    },
+}
 
 # (clé) -> (mode, FR, EN, consigne FR, consigne EN)
 _S = {
@@ -19,7 +36,7 @@ _S = {
     "key_facts": ("auto", "Faits majeurs", "Key facts", "", ""),
     "facts_region": ("auto", "Faits majeurs par région", "Key facts by region", "", ""),
     "facts_country": ("auto", "Faits majeurs par pays", "Key facts by country", "", ""),
-    "priority_alerts": ("auto", "Alertes prioritaires", "Priority alerts", "", ""),
+    "priority_alerts": ("auto", "Événements prioritaires à examiner", "Priority events for review", "", ""),
     "chronology": ("auto", "Chronologie", "Chronology", "", ""),
     "risk_table": ("auto", "Tableau des risques (probabilité × impact)", "Risk table (likelihood × impact)", "", ""),
     "country_scores": ("auto", "Scores de risque par pays", "Country risk scores", "", ""),
@@ -107,6 +124,8 @@ LABELS = {
         "fact": "Fait", "computed": "Calcul", "estimate": "Estimation", "hypothesis": "Hypothèse",
         "confirmed": "Confirmé (2 sources distinctes ou plus)", "single_source": "Source unique",
         "unconfirmed_social": "Non confirmé (réseaux sociaux seuls)",
+        "media_crosscheck": "Plusieurs éditeurs médias liés",
+        "one_media_publisher": "Un seul éditeur média lié", "insufficient_evidence": "Aucun éditeur média comptabilisé",
         "draft": "Brouillon", "in_review": "En validation", "validated": "Validé", "archived": "Archivé",
         "watermark": "BROUILLON — NON VALIDÉ", "page": "Page", "version": "Version", "period": "Période",
         "analyst": "Analyste", "organization": "Organisation", "recipient": "Destinataire", "classification": "Confidentialité",
@@ -122,6 +141,8 @@ LABELS = {
         "fact": "Fact", "computed": "Computed", "estimate": "Estimate", "hypothesis": "Hypothesis",
         "confirmed": "Confirmed (2+ distinct sources)", "single_source": "Single source",
         "unconfirmed_social": "Unconfirmed (social media only)",
+        "media_crosscheck": "Multiple linked media publishers",
+        "one_media_publisher": "One linked media publisher", "insufficient_evidence": "No media publishers counted",
         "draft": "Draft", "in_review": "In review", "validated": "Validated", "archived": "Archived",
         "watermark": "DRAFT — NOT VALIDATED", "page": "Page", "version": "Version", "period": "Period",
         "analyst": "Analyst", "organization": "Organisation", "recipient": "Recipient", "classification": "Classification",
@@ -136,6 +157,7 @@ LABELS = {
 }
 
 KINDS = ("fact", "computed", "estimate", "hypothesis")  # types de paragraphe ; « heading » et « table » sont structurels
+EVIDENCE_STATUSES = ("confirmed", "single_source", "unconfirmed_social", "media_crosscheck", "one_media_publisher", "insufficient_evidence")
 
 
 def catalog(lang: str = "fr") -> list[dict]:

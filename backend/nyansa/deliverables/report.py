@@ -15,10 +15,11 @@ import difflib
 import json
 import threading
 import uuid
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import date, datetime, timezone
 from pathlib import Path
 
-from .catalog import CLASSIFICATIONS, KINDS, SECTIONS
+from .catalog import CLASSIFICATIONS, DECISION_FIELDS, DECISION_LABELS, KINDS, SECTIONS
 from ..persistence import atomic_write_json
 
 ROLE_EDIT = frozenset({"analyst", "admin"})
@@ -57,6 +58,30 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _update_decision(current: dict, payload: object, language: str) -> dict:
+    labels = DECISION_LABELS[language]
+    if not isinstance(payload, dict) or payload.keys() - DECISION_FIELDS.keys():
+        raise Invalid("Champs de la décision inconnus" if language == "fr" else "Unknown decision fields")
+    updated = dict(current)
+    for key, value in payload.items():
+        limit = DECISION_FIELDS[key]
+        if not isinstance(value, str) or len(value.strip()) > limit:
+            message = (f"« {labels[key]} » doit contenir au plus {limit} caractères" if language == "fr"
+                       else f"{labels[key]} must contain no more than {limit} characters")
+            raise Invalid(message)
+        value = value.strip()
+        if key == "due_date" and value:
+            try:
+                if date.fromisoformat(value).isoformat() != value:
+                    raise ValueError
+            except ValueError:
+                message = ("L’échéance doit être une date au format AAAA-MM-JJ" if language == "fr"
+                           else "The due date must use YYYY-MM-DD")
+                raise Invalid(message) from None
+        updated[key] = value
+    return updated
+
+
 def check_report(report: dict) -> list[dict]:
     """Contrôles avant validation. Chaque anomalie : {severity: error|warning, section, block, message}."""
     issues: list[dict] = []
@@ -72,6 +97,13 @@ def check_report(report: dict) -> list[dict]:
         add("error", "Organisation non renseignée")
     if not report.get("title"):
         add("error", "Titre vide")
+    decision = meta.get("decision")
+    if decision is not None:
+        labels = DECISION_LABELS["fr" if fr else "en"]
+        for key in DECISION_FIELDS:
+            if not decision.get(key, "").strip():
+                message = (f"Renseignez le champ « {labels[key]} »" if fr else f"Enter {labels[key].lower()}")
+                add("error", message, "decision")
     n_sources = len(report.get("sources", []))
     social_only = 0
     for sec in report.get("sections", []):
@@ -80,15 +112,15 @@ def check_report(report: dict) -> list[dict]:
                 add("error", f"Section « {sec['title']} » vide : à rédiger ou à marquer « sans objet »", sec["key"])
         for b in sec["blocks"]:
             refs = b.get("refs", [])
-            if b["kind"] == "fact" and not refs:
+            if (b["kind"] == "fact" or b.get("event_id")) and not refs:
                 add("error", "Fait sans source : ajouter une référence ou le requalifier (estimation, hypothèse)", sec["key"], b["id"])
             if any(not isinstance(n, int) or n < 1 or n > n_sources for n in refs):
                 add("error", "Référence vers une source inexistante", sec["key"], b["id"])
             if b.get("status") == "unconfirmed_social":
                 social_only += 1
     if social_only:
-        add("warning", f"{social_only} fait(s) reposent uniquement sur des réseaux sociaux : ils restent étiquetés « non confirmé »" if fr
-            else f"{social_only} fact(s) rely on social media only: they stay labelled 'unconfirmed'")
+        add("warning", f"{social_only} éléments reposent uniquement sur des réseaux sociaux et portent le statut « Non confirmé »." if fr
+            else f"{social_only} items rely solely on social media and carry the status 'Unconfirmed'.")
     for w in report.get("warnings", []):
         add("warning", w)
     if meta.get("demo"):
@@ -169,8 +201,27 @@ def _lines(sections: list[dict]) -> dict[str, tuple[str, list[str]]]:
     return res
 
 
+def _version_snapshot(report: dict, actor: str, note: str) -> dict:
+    snapshot = {"version": report["version"], "at": report["updated_at"], "actor": actor,
+                "note": note, "title": report["title"], "sections": copy.deepcopy(report["sections"])}
+    if "decision" in report["meta"]:
+        snapshot["decision"] = dict(report["meta"]["decision"])
+    return snapshot
+
+
+def _version_lines(snapshot: dict, language: str) -> dict[str, tuple[str, list[str]]]:
+    lines = _lines(snapshot["sections"])
+    if "decision" in snapshot:
+        labels = DECISION_LABELS[language]
+        decision = snapshot["decision"]
+        decision_lines = [f"{labels[key]} — {decision.get(key) or '—'}" for key in DECISION_FIELDS]
+        return {"decision": (labels["heading"], decision_lines), **lines}
+    return lines
+
+
 class ReportStore:
-    def __init__(self, path: str | Path | None = None) -> None:
+    def __init__(self, path: str | Path | None = None, *, decision_access: Callable[[], bool] | None = None) -> None:
+        self._decision_access = decision_access
         self._lock = threading.RLock()
         self._path = Path(path) if path else None
         self._reports: dict[str, dict] = {}
@@ -183,6 +234,10 @@ class ReportStore:
     @property
     def persistent(self) -> bool:
         return self._path is not None
+
+    @property
+    def decision_enabled(self) -> bool:
+        return self._decision_access is None or self._decision_access()
 
     # --- persistance ---
     def _save(self) -> None:
@@ -201,12 +256,16 @@ class ReportStore:
 
     def _get(self, report_id: str) -> dict:
         report = self._reports.get(report_id)
-        if report is None:
+        if report is None or ("decision" in report["meta"] and not self.decision_enabled):
             raise NotFound("Livrable introuvable")
         return report
 
-    @staticmethod
-    def _can_read(report: dict, role: str) -> bool:
+    def _can_read(self, report: dict, role: str) -> bool:
+        if "decision" in report["meta"]:
+            if not self.decision_enabled:
+                return False
+            if role == "executive" and (not report.get("validated_at") or not report.get("validated_by")):
+                return False
         if report["status"] in ("validated", "archived"):
             return role in ROLE_READ_FINAL
         return role in ROLE_READ_DRAFT
@@ -217,12 +276,14 @@ class ReportStore:
     def create(self, built: dict, actor: str, role: str) -> dict:
         if role not in ROLE_EDIT:
             raise Forbidden("Rôle sans droit de création")
+        if "decision" in built["meta"] and not self.decision_enabled:
+            raise Forbidden("La fiche de décision requiert un accès nominatif")
         now = _now()
         report = {
             **copy.deepcopy(built), "id": uuid.uuid4().hex, "status": "draft", "version": 1, "created_by": actor, "created_at": now,
             "updated_at": now, "last_editor": actor, "validated_by": None, "validated_at": None, "audit": [], "versions": [],
         }
-        report["versions"].append({"version": 1, "at": now, "actor": actor, "note": "Brouillon généré", "title": report["title"], "sections": copy.deepcopy(report["sections"])})
+        report["versions"].append(_version_snapshot(report, actor, "Brouillon généré"))
         self._audit(report, actor, role, "create", report["template_id"])
         with self._lock:
             previous = copy.deepcopy(self._reports)
@@ -263,6 +324,12 @@ class ReportStore:
             before = json.dumps([report["title"], report["meta"], report["sections"]], sort_keys=True)
             new_title = report["title"] if title is None else str(title).strip()[:MAX_TITLE]
             new_meta = dict(report["meta"])
+            if meta is not None and not isinstance(meta, dict):
+                raise Invalid("Métadonnées invalides")
+            if meta and "decision" in meta:
+                if "decision" not in new_meta:
+                    raise Invalid("Ce document ne comporte pas de fiche de décision")
+                new_meta["decision"] = _update_decision(new_meta["decision"], meta["decision"], report["language"])
             for k in ("recipient", "analyst", "organization"):
                 if meta and k in meta:
                     new_meta[k] = str(meta[k]).strip()[:200]
@@ -275,7 +342,7 @@ class ReportStore:
                 return copy.deepcopy(report)  # rien n'a changé : pas de nouvelle version
             previous = copy.deepcopy(self._reports)
             report.update(title=new_title, meta=new_meta, sections=new_sections, version=report["version"] + 1, updated_at=_now(), last_editor=actor)
-            report["versions"].append({"version": report["version"], "at": report["updated_at"], "actor": actor, "note": note[:200], "title": new_title, "sections": copy.deepcopy(new_sections)})
+            report["versions"].append(_version_snapshot(report, actor, note[:200]))
             self._audit(report, actor, role, "edit", f"v{report['version']}")
             self._save_or_restore(previous)
             return copy.deepcopy(report)
@@ -356,7 +423,8 @@ class ReportStore:
         by_version = {v["version"]: v for v in report["versions"]}
         if a not in by_version or b not in by_version:
             raise NotFound("Version inconnue")
-        left, right = _lines(by_version[a]["sections"]), _lines(by_version[b]["sections"])
+        left = _version_lines(by_version[a], report["language"])
+        right = _version_lines(by_version[b], report["language"])
         out = []
         for key in [*right, *(k for k in left if k not in right)]:
             title_l, lines_l = left.get(key, ("", []))

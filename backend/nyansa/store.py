@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 from .countries import COUNTRIES_BY_ISO
 from .models import Event, RawDocument, Source, SourceRef
+from .models import DocumentEditorialMetadata
 from .taxonomy import Domain, Region
 from .text import fold
 
@@ -152,6 +153,16 @@ class InMemoryStore:
         with self._lock:
             if key in self._doc_keys:
                 return False
+            if doc.editorial_metadata is None:
+                source = self._sources.get(doc.source_id)
+                if source is None:
+                    raise ValueError(f"Source inconnue : {doc.source_id!r}")
+                doc = copy.copy(doc)
+                doc.editorial_metadata = DocumentEditorialMetadata(
+                    reliability=source.default_reliability,
+                    publisher_id=source.publisher_id,
+                    social=source.channel == "social",
+                )
             self._doc_keys.add(key)
             self._documents.append(doc)
             self._doc_by_id[doc.id] = doc
@@ -234,5 +245,26 @@ class InMemoryStore:
         return list(self._audit)
 
     def source_ref(self, doc: RawDocument) -> SourceRef:
-        source = self._sources[doc.source_id]
-        return SourceRef(doc.id, source.id, source.default_reliability, social=source.channel == "social", publisher_id=source.publisher_id)
+        with self._lock:
+            stored = self._doc_by_id.get(doc.id)
+            metadata = (
+                stored.editorial_metadata
+                if stored is not None and stored.source_id == doc.source_id
+                else doc.editorial_metadata
+            )
+            if metadata is not None:
+                return SourceRef(
+                    document_id=doc.id,
+                    source_id=doc.source_id,
+                    reliability=metadata.reliability,
+                    social=metadata.social,
+                    publisher_id=metadata.publisher_id,
+                )
+            source = self._sources[doc.source_id]
+            return SourceRef(
+                document_id=doc.id,
+                source_id=source.id,
+                reliability=source.default_reliability,
+                social=source.channel == "social",
+                publisher_id=source.publisher_id,
+            )

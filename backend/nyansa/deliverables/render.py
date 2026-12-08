@@ -9,10 +9,9 @@ import zipfile
 from datetime import datetime
 from xml.sax.saxutils import escape as xml_escape
 
-from .catalog import LABELS
+from .catalog import DECISION_LABELS, EVIDENCE_STATUSES, LABELS
 
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
-STATUS_KEYS = ("confirmed", "single_source", "unconfirmed_social")
 
 
 def clean(text: object) -> str:
@@ -30,7 +29,12 @@ def watermark(report: dict) -> str | None:
     parts = []
     if report["meta"].get("demo"):
         parts.append("DONNÉES FICTIVES — DÉMONSTRATION" if report["language"] == "fr" else "FICTITIOUS DATA — DEMONSTRATION")
-    if report["status"] not in ("validated", "archived"):
+    archived_draft = (
+        report["status"] == "archived"
+        and "decision" in report["meta"]
+        and not report.get("validated_at")
+    )
+    if report["status"] not in ("validated", "archived") or archived_draft:
         parts.append(L["watermark"])
     return " · ".join(parts) or None
 
@@ -46,7 +50,7 @@ def block_label(report: dict, block: dict) -> str:
 
 def status_label(report: dict, block: dict) -> str | None:
     s = block.get("status")
-    return LABELS[report["language"]][s] if s in STATUS_KEYS else None
+    return LABELS[report["language"]][s] if s in EVIDENCE_STATUSES else None
 
 
 def refs_text(block: dict) -> str:
@@ -67,6 +71,15 @@ def cover_rows(report: dict) -> list[tuple[str, str]]:
     if report.get("validated_by"):
         rows.append(("Validation" if report["language"] == "fr" else "Validation", f"{report['validated_by']} — {report['validated_at'][:10]}"))
     return rows
+
+
+def decision_summary(report: dict) -> tuple[str, list[tuple[str, str]]] | None:
+    decision = report["meta"].get("decision")
+    if decision is None:
+        return None
+    labels = DECISION_LABELS[report["language"]]
+    fields = ("proposal", "owner", "due_date", "impact_if_deferred")
+    return labels["heading"], [(labels[key], decision.get(key) or "–") for key in fields]
 
 
 def template_title(report: dict) -> str:
@@ -94,6 +107,14 @@ body { font: 10.5pt/1.55 "Segoe UI", "DejaVu Sans", Arial, sans-serif; color: #1
 .cover h1 { font-size: 25pt; line-height: 1.12; margin: 10mm 0 2mm; color: #12203b; letter-spacing: -.02em; } .cover .sub { font-size: 13pt; color: #566; margin-bottom: 10mm; }
 .cover .statusline { display: inline-block; margin: 0 0 7mm; padding: 5px 9px; border-left: 3px solid #c0392b; background: #f4f6fb; color: #34415a; font-size: 8.5pt; font-weight: 700; }
 .cover table { border-collapse: collapse; } .cover td { padding: 3px 14px 3px 0; vertical-align: top; } .cover td:first-child { color: #566; }
+.cover.has-decision { padding-top: 12mm; }
+.cover.has-decision .brand, .cover.has-decision .sub, .cover.has-decision .statusline { margin-bottom: 3mm; }
+.cover.has-decision h1 { margin-top: 5mm; }
+.decision { padding: 2mm 4mm; margin-bottom: 5mm; background: #f4f6fb; border-left: 3px solid #12203b; }
+.decision h2 { margin-top: 0; }
+.decision dl { margin: 0; }
+.decision dt { font-weight: 700; color: #12203b; break-after: avoid; }
+.decision dd { margin: 0 0 1.5mm; overflow-wrap: anywhere; }
 .warn { margin-top: 10mm; padding: 6px 10px; border-left: 4px solid #e08a1e; background: #fdf3e3; }
 h2 { font-size: 14pt; color: #12203b; border-bottom: 1px solid #c9d1e0; padding-bottom: 2px; margin: 8mm 0 3mm; break-after: avoid; }
 h3 { font-size: 11.5pt; margin: 5mm 0 1mm; break-after: avoid; }
@@ -110,11 +131,19 @@ footer { margin-top: 10mm; border-top: 1px solid #c9d1e0; padding-top: 2mm; font
 
 def render_html(report: dict) -> str:
     L, e = LABELS[report["language"]], lambda x: html.escape(clean(x), quote=True)  # noqa: E731
+    decision = decision_summary(report)
     out = [f'<!doctype html><html lang="{report["language"]}"><head><meta charset="utf-8"><title>{e(report["title"])}</title><style>{_CSS}</style></head><body>']
     wm = watermark(report)
     if wm:
         out.append(f'<div class="wm">{e(wm)}</div>')
-    out.append(f'<section class="cover"><div class="brand">NYANSA · Renseignement Afrique · Sources ouvertes</div><span class="cls">{e(report["meta"]["classification"])}</span><h1>{e(report["title"])}</h1><div class="sub">{e(template_title(report))}</div><div class="statusline">{e(L[report["status"]])} · {e(L["version"])} {report["version"]}</div><div class="meta-kicker">Informations du document</div><table>')
+    cover_class = "cover has-decision" if decision else "cover"
+    out.append(f'<section class="{cover_class}"><div class="brand">NYANSA · Renseignement Afrique · Sources ouvertes</div><span class="cls">{e(report["meta"]["classification"])}</span><h1>{e(report["title"])}</h1><div class="sub">{e(template_title(report))}</div><div class="statusline">{e(L[report["status"]])} · {e(L["version"])} {report["version"]}</div>')
+    if decision:
+        heading, rows = decision
+        out.append(f'<section class="decision"><h2>{e(heading)}</h2><dl>')
+        out += [f"<dt>{e(label)}</dt><dd>{e(value)}</dd>" for label, value in rows]
+        out.append("</dl></section>")
+    out.append('<div class="meta-kicker">Informations du document</div><table>')
     out += [f"<tr><td>{e(k)}</td><td>{e(v)}</td></tr>" for k, v in cover_rows(report)]
     out.append("</table>")
     out += [f'<div class="warn">{e(w)}</div>' for w in report.get("warnings", [])]
@@ -238,6 +267,12 @@ def render_docx(report: dict) -> bytes:
     d.body.append(d.para(d.run(report["title"], bold=True), "Title"))
     d.body.append(d.para(d.run(f'{L[report["status"]]} · {L["version"]} {report["version"]}', bold=True, color="4A5A78", size=18)))
     d.body.append(d.para(d.run(template_title(report), color="556677", size=26)))
+    decision = decision_summary(report)
+    if decision:
+        heading, rows = decision
+        d.body.append(d.para(d.run(heading), "Heading1"))
+        for label, value in rows:
+            d.body.append(d.para(d.run(label + "  ", bold=True, color="12203B") + d.run(value)))
     for k, v in cover_rows(report):
         d.body.append(d.para(d.run(f"{k} : ", color="556677") + d.run(v)))
     for w in report.get("warnings", []):

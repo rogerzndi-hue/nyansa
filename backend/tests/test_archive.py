@@ -123,10 +123,10 @@ class ArchiveTest(unittest.TestCase):
 
             calls = {"count": 0}
 
-            def process_then_fail(target_store, document):
+            def process_then_fail(target_store, document, **options):
                 calls["count"] += 1
                 if calls["count"] == 1:
-                    original_process_document(target_store, document)
+                    original_process_document(target_store, document, **options)
                     return
                 raise RuntimeError("Panne simulée pendant le pipeline")
 
