@@ -16,6 +16,8 @@ const SHAREABLE = new Set(["PUBLIC", "INTERNE"]); // CONFIDENTIEL et RESTREINT :
 const ANALYST_KINDS = ["fact", "estimate", "hypothesis"];
 
 const state = { caps: null, meta: null, catalog: [], byId: {}, countries: [], rec: null, work: null, dirty: false, issues: [], who: "", role: "analyst", seq: 0 };
+const requests = { catalog: 0, list: 0, report: 0 };
+let editRevision = 0;
 const fmtDate = (iso) => (iso ? new Date(iso).toLocaleString("fr-FR", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "");
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const httpUrl = (u) => (typeof u === "string" && /^https?:\/\//.test(u) ? u : null);
@@ -41,6 +43,19 @@ async function run(fn) {
   }
 }
 const canEdit = () => EDIT.has(state.role) && state.rec?.status === "draft";
+const canLeaveDraft = () => !state.dirty || confirm("Des modifications non enregistrées seront perdues. Continuer ?");
+
+async function loadLatest(key, request, apply) {
+  const id = ++requests[key];
+  let result;
+  try {
+    result = await request();
+  } catch (err) {
+    if (id === requests[key]) throw err;
+    return;
+  }
+  if (id === requests[key]) apply(result);
+}
 
 // --- identité -------------------------------------------------------------------------------------------
 function initIdentity() {
@@ -51,12 +66,22 @@ function initIdentity() {
   for (const [k, v] of Object.entries(ROLES)) role.append(h("option", { value: k, selected: k === state.role }, v));
   $("who").value = state.who;
   const apply = async () => {
-    state.who = $("who").value.trim();
+    const user = $("who").value.trim();
+    if (state.who === user && state.role === role.value) return;
+    if (!canLeaveDraft()) {
+      $("who").value = state.who;
+      role.value = state.role;
+      return;
+    }
+    const id = state.rec?.id ?? location.hash.slice(1);
+    state.who = user;
     state.role = role.value;
     prefs.write({ user: state.who, role: state.role });
     setIdentity({ user: state.who, role: state.role });
     $("n-analyst").value ||= state.who;
-    await run(async () => { await refreshList(); if (state.rec) await openReport(state.rec.id, { keepIssues: true }); });
+    showReport(null);
+    if (id) setReportLocation(id);
+    await Promise.all([run(refreshList), id && openReport(id)]);
   };
   $("who").addEventListener("change", apply);
   role.addEventListener("change", apply);
@@ -76,9 +101,16 @@ function renderForm() {
     $("n-domains").append(h("label", { class: "inl" }, h("input", { type: "checkbox", value: k }), ` ${v}`));
   }
   tpl.addEventListener("change", syncTemplate);
-  $("n-lang").addEventListener("change", async () => {
-    const cat = await run(() => api.catalog($("n-lang").value));
-    if (cat) { state.catalog = cat; state.byId = Object.fromEntries(cat.map((t) => [t.id, t])); const cur = tpl.value; clear(tpl); for (const t of cat) tpl.append(h("option", { value: t.id, selected: t.id === cur }, `${t.number}. ${t.title}`)); syncTemplate(); }
+  $("n-lang").addEventListener("change", () => {
+    const language = $("n-lang").value;
+    return run(() => loadLatest("catalog", () => api.catalog(language), (catalog) => {
+      state.catalog = catalog;
+      state.byId = Object.fromEntries(catalog.map((t) => [t.id, t]));
+      const current = tpl.value;
+      clear(tpl);
+      for (const t of catalog) tpl.append(h("option", { value: t.id, selected: t.id === current }, `${t.number}. ${t.title}`));
+      syncTemplate();
+    }));
   });
   $("new-form").addEventListener("submit", (e) => { e.preventDefault(); createReport(); });
   $("n-analyst").value = state.who;
@@ -115,11 +147,11 @@ function formParams() {
 }
 
 async function createReport() {
+  if (!canLeaveDraft()) return;
   const rec = await run(() => api.createReport(formParams()));
   if (!rec) return;
+  showReport(rec);
   say("Brouillon généré.", true);
-  await refreshList();
-  await openReport(rec.id);
 }
 
 function applyQuery() {
@@ -131,8 +163,12 @@ function applyQuery() {
 }
 
 // --- liste ----------------------------------------------------------------------------------------------
-async function refreshList() {
-  const rows = await api.reports({ status: $("l-status").value, q: $("l-q").value.trim() });
+function refreshList() {
+  const filters = { status: $("l-status").value, q: $("l-q").value.trim() };
+  return loadLatest("list", () => api.reports(filters), renderList);
+}
+
+function renderList(rows) {
   const ul = $("list");
   clear(ul);
   $("list-sub").textContent = rows.length ? `· ${rows.length}` : "";
@@ -145,17 +181,37 @@ async function refreshList() {
   }
 }
 
-async function openReport(id, { keepIssues = false } = {}) {
-  if (state.dirty && state.rec?.id !== id && !confirm("Des modifications non enregistrées seront perdues. Continuer ?")) return;
-  const rec = await run(() => api.report(id));
-  if (!rec) { state.rec = null; state.work = null; renderEditor(); return; }
+function setReportLocation(id) {
+  history.replaceState(null, "", `${location.pathname}${location.search}${id ? `#${id}` : ""}`);
+}
+
+function showReport(rec) {
+  requests.report++;
   state.rec = rec;
-  state.work = clone(rec.sections);
+  state.work = rec && { title: rec.title, meta: { ...rec.meta }, sections: clone(rec.sections) };
   state.dirty = false;
-  if (!keepIssues) state.issues = [];
-  history.replaceState(null, "", `${location.pathname}${location.search}#${rec.id}`);
+  state.issues = [];
+  setReportLocation(rec?.id);
   renderEditor();
-  refreshList().catch(() => {});
+  if (rec) refreshList().catch(() => {});
+}
+
+async function openReport(id) {
+  if (state.rec?.id === id || !canLeaveDraft()) {
+    requests.report++;
+    setReportLocation(state.rec?.id);
+    return;
+  }
+  const revision = editRevision;
+  const loaded = await run(() => loadLatest("report", () => api.report(id), (rec) => {
+    if (editRevision !== revision) {
+      setReportLocation(state.rec?.id);
+      say("Ouverture interrompue : le brouillon a été modifié pendant le chargement.");
+      return;
+    }
+    showReport(rec);
+  }));
+  if (loaded === null) setReportLocation(state.rec?.id);
 }
 
 // --- éditeur --------------------------------------------------------------------------------------------
@@ -166,7 +222,7 @@ function withRefs(text) {
   });
 }
 
-const touch = () => { state.dirty = true; const b = $("save-btn"); if (b) b.disabled = false; const d = $("dirty"); if (d) d.hidden = false; };
+const touch = () => { editRevision++; state.dirty = true; const b = $("save-btn"); if (b) b.disabled = false; const d = $("dirty"); if (d) d.hidden = false; };
 function rerender() { const y = window.scrollY; renderEditor(); window.scrollTo(0, y); }
 
 function autoBlock(sec, b, editable) {
@@ -200,9 +256,9 @@ function analystBlock(sec, b, editable) {
 function sectionView(sec, idx, rec, editable) {
   const locked = sec.key === "sources";
   const moves = editable && !locked ? [
-    h("button", { type: "button", class: "btn small-btn", "aria-label": "Monter la section", disabled: idx === 0, onclick: () => { const w = state.work; [w[idx - 1], w[idx]] = [w[idx], w[idx - 1]]; touch(); rerender(); } }, "↑"),
-    h("button", { type: "button", class: "btn small-btn", "aria-label": "Descendre la section", disabled: idx >= state.work.length - 2, onclick: () => { const w = state.work; [w[idx + 1], w[idx]] = [w[idx], w[idx + 1]]; touch(); rerender(); } }, "↓"),
-    h("button", { type: "button", class: "btn small-btn", onclick: () => { if (confirm(`Retirer la section « ${sec.title} » ?`)) { state.work.splice(idx, 1); touch(); rerender(); } } }, "Retirer la section"),
+    h("button", { type: "button", class: "btn small-btn", "aria-label": "Monter la section", disabled: idx === 0, onclick: () => { const w = state.work.sections; [w[idx - 1], w[idx]] = [w[idx], w[idx - 1]]; touch(); rerender(); } }, "↑"),
+    h("button", { type: "button", class: "btn small-btn", "aria-label": "Descendre la section", disabled: idx >= state.work.sections.length - 2, onclick: () => { const w = state.work.sections; [w[idx + 1], w[idx]] = [w[idx], w[idx + 1]]; touch(); rerender(); } }, "↓"),
+    h("button", { type: "button", class: "btn small-btn", onclick: () => { if (confirm(`Retirer la section « ${sec.title} » ?`)) { state.work.sections.splice(idx, 1); touch(); rerender(); } } }, "Retirer la section"),
   ] : [];
   const na = sec.mode === "analyst" && editable
     ? h("label", { class: "small muted" }, h("input", { type: "checkbox", checked: sec.na, onchange: (e) => { sec.na = e.target.checked; touch(); } }), " Sans objet")
@@ -225,16 +281,42 @@ function sourcesView(rec) {
         title: s.channel === "social" ? "Voir la publication (non vérifiée)" : "Lire l'article" }, s.channel === "social" ? "Post ↗" : "Lire ↗") : h("span", { class: "muted" }, "–"))))))) : h("p", { class: "muted" }, "Aucune source : le document ne contient aucun fait.");
 }
 
+let fallbackPreviewUrl;
 async function download(fmt) {
   if (state.dirty) return say("Enregistrez vos modifications avant d'exporter : l'export porte sur la version enregistrée.");
-  const out = await run(() => api.exportBlob(state.rec.id, fmt));
-  if (!out) return;
+  const rec = state.rec;
+  // Réserver l'onglet pendant le clic, avant que la requête ne perde l'activation utilisateur.
+  const preview = fmt === "html" ? window.open("about:blank", "_blank") : null;
+  if (preview) {
+    preview.opener = null;
+    preview.document.title = "Nyansa – Aperçu HTML";
+    preview.document.body.textContent = "Préparation de l’aperçu…";
+  }
+  const out = await run(() => api.exportBlob(rec.id, fmt));
+  if (!out) {
+    preview?.close();
+    return;
+  }
   const url = URL.createObjectURL(out.blob);
-  if (fmt === "html") window.open(url, "_blank", "noopener");
-  else h("a", { href: url, download: out.name }).click();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  say(fmt === "html" ? "Export HTML ouvert : Imprimer > Enregistrer au format PDF." : `Export ${fmt.toUpperCase()} téléchargé : ${out.name}`, true);
-  openReport(state.rec.id, { keepIssues: true });
+  if (fmt !== "html") {
+    h("a", { href: url, download: out.name }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    say(`Export ${fmt.toUpperCase()} téléchargé : ${out.name}`, true);
+  } else if (preview && !preview.closed) {
+    preview.location.replace(url);
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    say("Aperçu HTML ouvert. Pour créer un PDF, utilisez Imprimer > Enregistrer au format PDF.", true);
+  } else {
+    if (fallbackPreviewUrl) URL.revokeObjectURL(fallbackPreviewUrl);
+    fallbackPreviewUrl = url;
+    say("Aperçu HTML prêt.", true);
+    $("msg").append(" ", h("a", { href: url, target: "_blank", rel: "noopener" }, "Ouvrir l’aperçu HTML"));
+  }
+  const latest = await api.report(rec.id).catch(() => null);
+  if (latest && state.rec === rec) {
+    rec.audit = latest.audit;
+    if (!state.dirty) renderEditor();
+  }
 }
 
 async function transition(action, needsComment) {
@@ -243,19 +325,21 @@ async function transition(action, needsComment) {
   if (needsComment) { comment = prompt(action === "reject" ? "Motif du rejet (obligatoire) :" : "Commentaire (facultatif) :") ?? null; if (comment === null) return; }
   const rec = await run(() => api.act(state.rec.id, action, { comment }));
   if (!rec) return;
-  state.issues = [];
+  showReport(rec);
   say({ submit: "Envoyé en validation.", validate: "Document validé.", reject: "Renvoyé en brouillon.", archive: "Archivé." }[action] ?? "Fait.", true);
-  await openReport(rec.id);
 }
 
 async function save() {
   const rec = state.rec;
-  const meta = { classification: $("e-class").value, analyst: $("e-analyst").value.trim(), organization: $("e-org").value.trim(), recipient: $("e-recipient").value.trim() };
-  const saved = await run(() => api.updateReport(rec.id, { expected_version: rec.version, title: $("e-title").value.trim(), meta, sections: state.work, note: "Modification" }));
-  if (!saved) return;
+  const { title, meta, sections } = state.work;
+  const editor = $("editor");
+  editor.inert = true;
+  const saved = await run(() => api.updateReport(rec.id, { expected_version: rec.version, title, meta, sections, note: "Modification" }))
+    .finally(() => { editor.inert = false; });
+  if (!saved || state.rec !== rec) return;
+  showReport(saved);
+  $("e-title").focus();
   say(saved.version === rec.version ? "Aucun changement." : `Enregistré : version ${saved.version}.`, true);
-  state.issues = [];
-  await openReport(saved.id);
 }
 
 function sharePanel(rec) {
@@ -293,18 +377,37 @@ function renderEditor() {
   clear(el);
   if (!rec) { el.append(h("p", { class: "muted" }, "Sélectionnez un livrable ou générez-en un.")); return; }
   const editable = canEdit();
-  const m = rec.meta;
-  const field = (id, label, value, max = 200) => h("label", {}, label, h("input", { id, value, maxlength: max, disabled: !editable, oninput: touch }));
-  const cls = h("select", { id: "e-class", disabled: !editable, onchange: touch }, ["PUBLIC", "INTERNE", "CONFIDENTIEL", "RESTREINT"].map((c) => h("option", { value: c, selected: c === m.classification }, c)));
+  const work = state.work;
+  const m = work.meta;
+  const globalIssues = state.issues.filter((issue) => !issue.section);
+  const field = (id, label, key) => h("label", {}, label, h("input", {
+    id, value: m[key], maxlength: 200, disabled: !editable,
+    oninput: (e) => { m[key] = e.target.value; touch(); },
+  }));
+  const cls = h("select", { id: "e-class", disabled: !editable, onchange: (e) => { m.classification = e.target.value; touch(); } }, ["PUBLIC", "INTERNE", "CONFIDENTIEL", "RESTREINT"].map((c) => h("option", { value: c, selected: c === m.classification }, c)));
 
   const actions = [];
   if (editable) actions.push(h("button", { type: "button", class: "btn go", id: "save-btn", disabled: !state.dirty, onclick: save }, "Enregistrer"));
-  actions.push(h("button", { type: "button", class: "btn", onclick: () => run(async () => { const r = await api.check(rec.id); state.issues = r.issues; renderEditor(); say(r.issues.some((i) => i.severity === "error") ? "Points bloquants avant validation (voir dans les sections)." : "Aucun point bloquant.", !r.issues.some((i) => i.severity === "error")); }) }, "Contrôler"));
+  actions.push(h("button", { type: "button", class: "btn", onclick: () => {
+    if (state.dirty) return say("Enregistrez vos modifications avant de contrôler le livrable.");
+    return run(async () => {
+      const r = await api.check(rec.id);
+      if (state.rec !== rec || state.dirty) return;
+      state.issues = r.issues;
+      renderEditor();
+      const blocked = r.issues.some((i) => i.severity === "error");
+      say(blocked ? "Points bloquants avant validation (voir dans les sections)." : "Aucun point bloquant.", !blocked);
+    });
+  } }, "Contrôler"));
   if (rec.status === "draft" && EDIT.has(state.role)) actions.push(h("button", { type: "button", class: "btn go", onclick: () => transition("submit", false) }, "Soumettre à validation"));
   if (rec.status === "in_review" && VALIDATE.has(state.role)) actions.push(
     h("button", { type: "button", class: "btn go", onclick: () => transition("validate", true) }, "Valider"),
     h("button", { type: "button", class: "btn", onclick: () => transition("reject", true) }, "Rejeter"));
-  if (EDIT.has(state.role)) actions.push(h("button", { type: "button", class: "btn", onclick: async () => { const c = await run(() => api.act(rec.id, "duplicate")); if (c) { await refreshList(); openReport(c.id); } } }, "Dupliquer"));
+  if (EDIT.has(state.role)) actions.push(h("button", { type: "button", class: "btn", onclick: async () => {
+    if (state.dirty) return say("Enregistrez vos modifications avant de dupliquer le livrable.");
+    const copy = await run(() => api.act(rec.id, "duplicate"));
+    if (copy) showReport(copy);
+  } }, "Dupliquer"));
   if ((EDIT.has(state.role) || VALIDATE.has(state.role)) && ["draft", "validated"].includes(rec.status)) actions.push(h("button", { type: "button", class: "btn", onclick: () => confirm("Archiver ce document ?") && transition("archive", false) }, "Archiver"));
   const wm = rec.status === "validated" || rec.status === "archived" ? "" : " Brouillon : le fichier porte le filigrane NON VALIDÉ.";
   const exports = [
@@ -316,17 +419,18 @@ function renderEditor() {
   el.append(...[ // Element.append ne déplie pas les tableaux et écrirait « null » : on aplatit et on filtre
     h("div", { class: "dl-meta" }, h("span", { class: `badge st-${rec.status}` }, STATUS[rec.status]), h("span", { class: "muted" }, `version ${rec.version} · créé par ${rec.created_by} · modifié par ${rec.last_editor} · ${fmtDate(rec.updated_at)}`),
       rec.validated_by ? h("span", { class: "muted" }, `· validé par ${rec.validated_by}, ${fmtDate(rec.validated_at)}`) : null, h("span", { class: "tag t-todo", id: "dirty", hidden: !state.dirty }, "modifications non enregistrées")),
-    h("label", { class: "dl-title" }, "Titre ", h("input", { id: "e-title", value: rec.title, maxlength: 300, disabled: !editable, oninput: touch })),
+    h("label", { class: "dl-title" }, "Titre ", h("input", { id: "e-title", value: work.title, maxlength: 300, disabled: !editable, oninput: (e) => { work.title = e.target.value; touch(); } })),
     m.demo ? h("p", { class: "dl-warn" }, "Données fictives de démonstration : filigrane maintenu sur tous les exports.") : null,
     rec.warnings.map((w) => h("p", { class: "dl-note" }, w)),
     rec.status !== "draft" ? h("p", { class: "dl-note" }, "Document verrouillé : pour le modifier, le rejeter (validateur) ou le dupliquer.") : null,
-    h("details", {}, h("summary", {}, "Informations du document"), h("div", { class: "dl-info" }, field("e-analyst", "Analyste ", m.analyst), field("e-org", "Organisation ", m.organization), field("e-recipient", "Destinataire ", m.recipient), h("label", {}, "Confidentialité ", cls))),
+    h("details", {}, h("summary", {}, "Informations du document"), h("div", { class: "dl-info" }, field("e-analyst", "Analyste ", "analyst"), field("e-org", "Organisation ", "organization"), field("e-recipient", "Destinataire ", "recipient"), h("label", {}, "Confidentialité ", cls))),
     h("div", { class: "dl-actions" }, actions),
     h("div", { class: "dl-actions" }, h("b", { class: "small muted" }, "Exporter"), exports),
+    state.caps?.pdf === false ? h("p", { class: "muted small" }, "PDF direct indisponible. Ouvrez « Aperçu / impression », puis choisissez « Enregistrer au format PDF ».") : null,
     sharePanel(rec),
     h("p", { class: "muted small" }, state.caps?.llm ? "" : "Assistant IA non connecté : aucune clé configurée. Correction, résumé, développement et traduction restent manuels."),
-    state.issues.length && !state.issues.some((i) => i.section) ? h("ul", { class: "dl-warn" }, state.issues.map((i) => h("li", {}, i.message))) : null,
-    state.work.map((s, i) => sectionView(s, i, rec, editable)),
+    globalIssues.length ? h("ul", { class: "dl-warn" }, globalIssues.map((i) => h("li", {}, i.message))) : null,
+    work.sections.map((s, i) => sectionView(s, i, rec, editable)),
     h("details", {}, h("summary", {}, `Versions (${rec.versions.length}) et comparaison`), h("div", { id: "versions", class: "dl-versions" })),
     h("details", {}, h("summary", {}, `Journal d'audit (${rec.audit.length})`), h("ul", { class: "small" }, rec.audit.map((a) => h("li", {}, `${fmtDate(a.at)} · ${a.actor} (${a.role}) · ${a.action}${a.detail ? ` · ${a.detail}` : ""}`)))),
   ].flat().filter(Boolean));

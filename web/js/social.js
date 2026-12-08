@@ -22,7 +22,7 @@ const KIND_FORM = {
   keyword: { label: "Mot ou expression", placeholder: "coup d'État", instance: false, help: "Ne collecte rien : repère ce mot dans les publications déjà collectées." },
 };
 
-const state = { data: null, meta: null, risk: [], who: "", role: "analyst", timer: 0 };
+const state = { data: null, meta: null, risk: [], who: "", role: "analyst", refreshId: 0, savingWatch: false };
 const httpUrl = (u) => (typeof u === "string" && /^https?:\/\//.test(u) ? u : null);
 const fmt = (iso) => (iso ? new Date(iso).toLocaleString("fr-FR", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "–");
 const shortName = (n) => { const s = String(n ?? "").split(" (")[0]; return s.length > 24 ? s.slice(0, 23) + "…" : s; };
@@ -70,7 +70,7 @@ function syncForm() {
   $("w-value").placeholder = f.placeholder;
   $("w-instance-wrap").hidden = !f.instance;
   $("w-help").textContent = canWrite() ? f.help : "Votre rôle ne permet pas de gérer les veilles (analyste, responsable de veille ou admin).";
-  for (const el of $("w-form").elements) el.disabled = !canWrite();
+  for (const el of $("w-form").elements) el.disabled = !canWrite() || state.savingWatch;
 }
 
 function initForm() {
@@ -84,6 +84,7 @@ function initForm() {
 }
 
 async function addWatch() {
+  if (!canWrite() || state.savingWatch) return;
   const choice = $("w-kind").value;
   const [platform, kind] = choice.includes(":") ? choice.split(":") : [undefined, choice];
   const body = {
@@ -92,15 +93,20 @@ async function addWatch() {
     categories: [...$("w-domains").querySelectorAll("input:checked")].map((i) => i.value),
   };
   if (KIND_FORM[choice].instance) body.instance = $("w-instance").value.trim();
-  const w = await api.addWatch(body);
-  $("w-form").reset();
-  $("w-instance").value = "mastodon.social";
+  state.savingWatch = true;
   syncForm();
-  await refresh();
-  const live = w.collectable && !state.data.demo;
-  say(live ? "Veille ajoutée : collecte lancée, premiers résultats dans quelques secondes."
-    : w.collectable ? "Veille ajoutée (démonstration : aucune collecte réelle)." : "Veille ajoutée.", true);
-  if (live) for (const ms of [4000, 12000]) setTimeout(() => run(refresh), ms);
+  try {
+    const w = await api.addWatch(body);
+    $("w-form").reset();
+    await refresh();
+    const live = w.collectable && !state.meta.demo;
+    say(live ? "Veille ajoutée : collecte lancée, premiers résultats dans quelques secondes."
+      : w.collectable ? "Veille ajoutée (démonstration : aucune collecte réelle)." : "Veille ajoutée.", true);
+    if (live) for (const ms of [4000, 12000]) setTimeout(() => run(refresh), ms);
+  } finally {
+    state.savingWatch = false;
+    syncForm();
+  }
 }
 
 // --- rendu --------------------------------------------------------------------------------------------------
@@ -182,10 +188,23 @@ function renderPosts() {
 function render() { renderKpis(); renderWatches(); renderPosts(); }
 
 async function refresh() {
-  const params = { status: $("f-status").value, watch: $("f-watch").value };
-  const data = await api.social(params);
-  state.data = data;
-  render();
+  const requestId = ++state.refreshId;
+  const status = $("f-status").value;
+  const watchFilter = $("f-watch");
+  const watch = watchFilter.value;
+  try {
+    let data = await api.social({ status, watch });
+    if (requestId !== state.refreshId) return;
+    if (watch && !data.watches.some((w) => w.id === watch)) {
+      watchFilter.value = "";
+      data = await api.social({ status });
+      if (requestId !== state.refreshId) return;
+    }
+    state.data = data;
+    render();
+  } catch (err) {
+    if (requestId === state.refreshId) throw err;
+  }
 }
 
 async function main() {

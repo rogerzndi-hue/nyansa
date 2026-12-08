@@ -1,4 +1,4 @@
-// Carte navigable à deux fonds : « Satellite » (tuiles NASA GIBS) et « Map » (fond uni). Dans les deux cas,
+// Carte navigable à deux fonds : « Satellite » (tuiles NASA GIBS) et « Fond uni ». Dans les deux cas,
 // les pays sont dessinés avec leurs frontières et colorés selon le niveau de risque.
 // Navigation : molette, boutons, double-clic, glisser, pincement. Villes selon le niveau de zoom.
 // Repli : si les frontières ne chargent pas, ou pour un pays sans polygone (petites îles), un point est dessiné.
@@ -42,7 +42,7 @@ export function createMap(svg, { onSelect, onNote, tip, basemap = "sat" }) {
         el.addEventListener("error", () => {
           el.setAttribute("visibility", "hidden");
           failed += 1;
-          if (loaded === 0 && failed >= 4) onNote?.("Fond satellite indisponible (réseau ?). Passez en mode Map.");
+          if (loaded === 0 && failed >= 4) onNote?.("Fond satellite indisponible. Essayez le fond uni.");
         });
         tileEls.set(key, el);
         group.append(el);
@@ -165,8 +165,8 @@ export function createMap(svg, { onSelect, onNote, tip, basemap = "sat" }) {
 
   const schedule = () => { if (!raf) raf = requestAnimationFrame(draw); };
   const toLocal = (e) => {
-    const r = svg.getBoundingClientRect();
-    return [((e.clientX - r.left) * W) / r.width, ((e.clientY - r.top) * H) / r.height];
+    const point = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+    return [point.x, point.y];
   };
   const apply = (next) => { if (next !== view) { view = next; geomDirty = true; schedule(); } };
 

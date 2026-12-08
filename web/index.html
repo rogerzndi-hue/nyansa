@@ -17,6 +17,7 @@
     <div id="demo-banner" class="banner" hidden></div>
     <div class="filters">
       <label>Région <select id="f-region"></select></label>
+      <label>Pays <select id="f-country"></select></label>
       <label>Thème <select id="f-domain"></select></label>
       <label title="Filtre la liste d'événements et les indicateurs ; les scores de la carte restent calculés sur toutes les sources">Sources <select id="f-channel"></select></label>
     </div>
@@ -35,12 +36,17 @@
       <details class="small" id="al-rules"><summary>Règles d'alerte</summary><ul id="al-rules-list"></ul></details>
     </section>
 
+    <section class="card coverage-card" aria-labelledby="coverage-title">
+      <h2 id="coverage-title">Couverture de la veille <span class="muted" id="coverage-window"></span></h2>
+      <div id="coverage" aria-live="polite"><p class="muted">Chargement de la couverture…</p></div>
+    </section>
+
     <section class="card map-card">
       <div class="map-head">
         <h2>Carte des risques <span class="muted" id="map-sub"></span></h2>
         <div class="seg" role="group" aria-label="Fond de carte">
           <button type="button" id="mode-sat" aria-pressed="true">Satellite</button>
-          <button type="button" id="mode-map" aria-pressed="false">Map</button>
+          <button type="button" id="mode-map" aria-pressed="false">Fond uni</button>
         </div>
       </div>
       <div class="map-wrap">
@@ -60,6 +66,9 @@
 
     <section class="card events-card">
       <h2>Événements récents <span class="muted" id="ev-sub"></span></h2>
+      <details class="muted small quality-key"><summary>Lire les indices de fiabilité</summary>
+        <p>La lettre (A à F) décrit la fiabilité de la source. Le chiffre (1 à 6) estime la crédibilité de l’information. La criticité combine la probabilité et l’impact estimés, chacun sur 5.</p>
+      </details>
       <div class="table-wrap"><table id="events"></table></div>
       <div class="more-wrap" id="ev-more-wrap"></div>
     </section>
